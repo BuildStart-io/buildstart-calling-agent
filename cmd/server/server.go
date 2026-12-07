@@ -17,6 +17,7 @@ type server struct {
 	apiKeys   map[string]string
 	log       *slog.Logger
 	staticDir string
+	landline  *landlineService // nil unless LANDLINE_ENABLED=true
 }
 
 func openDB(dsn string) (*sql.DB, error) {

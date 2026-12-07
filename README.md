@@ -200,6 +200,79 @@ originating `sessionId`.
 
 ---
 
+## Landline (Cloud Telecom PBX)
+
+The engine can act as a SIP softphone on a Cloud Telecom extension, so the same Gemini Live agent answers and places
+landline calls (calling-agent-global `reports/LOCAL_INTEGRATION.md` §7). It is **off by default** and isolated from
+WhatsApp: the code lives only in `internal/landline/**` and `cmd/server/landline_*.go`. The existing files have just three
+one-line hooks: the `server.landline` field, `registerLandlineRoutes` in `routes()`, and `startLandline` in `main()`.
+While `LANDLINE_ENABLED` is not `true`, nothing starts and the `/api/v1/landline/*` routes do not exist.
+
+**How it works.**
+- The engine fetches the lines from the global platform's `engine-landline` Edge Function. It signs the request with
+  `PLATFORM_GLOBAL_WEBHOOK_SECRET`, and fetches at startup, every 60 s, and on `POST /api/v1/landline/reload`.
+- SIP passwords stay in memory only and are never logged.
+- Each line keeps one SIP-over-WSS registration.
+- Media uses Pion WebRTC with G.711 PCMU/PCMA over DTLS-SRTP. Audio is resampled 8 kHz ⇄ 16 kHz around the unchanged
+  `GeminiLiveAgent`, with a noise gate and an echo guard in between.
+- Events go through the existing global outbox: `call.completed`, `call.missed`, `call.ended` and `recording.ready`,
+  each with `channel:"landline"`.
+- Recordings go to the global private bucket under `landline/<agent_id>/<call_id>.wav`.
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `LANDLINE_ENABLED` | `false` | Master switch. |
+| `LANDLINE_MAX_CALLS_TOTAL` | `10` | Server-wide cap on concurrent landline calls (each line also has its own max). |
+| `LANDLINE_UDP_PORT_MIN` / `LANDLINE_UDP_PORT_MAX` | `40000` / `40100` | Pion UDP port range. In production use `40200`–`40300` so it never overlaps the spike. |
+| `LANDLINE_ICE_INTERFACES` | all except docker/bridge/veth | Set `eth0` on the Hetzner host. |
+| `LANDLINE_CONFIG_URL` | `…/engine-landline` next to `PLATFORM_GLOBAL_WEBHOOK_URL` | Override for the config endpoint. |
+| `LANDLINE_CONFIG_INTERVAL_SECONDS` | `60` | Config refresh interval. |
+| `LANDLINE_REGISTER_EXPIRES` | `600` | REGISTER expiry requested from the PBX. |
+| `LANDLINE_NOISE_GATE` / `LANDLINE_ECHO_GUARD` | `true` | Line-noise and echo handling (set `false` only for diagnosis). |
+| `LANDLINE_OFFER_SETUP` | `active` | DTLS role offered on outbound calls (`active` or `actpass`). |
+
+Gemini uses `GEMINI_API_KEY_GLOBAL` (else `GEMINI_API_KEY`).
+
+**Routes** (global API key only; any other key gets 404):
+- `GET /api/v1/landline/status`
+- `POST /api/v1/landline/reload`
+- `POST /api/v1/landline/lines/{id}/test`
+- `POST /api/v1/landline/calls` with body `{agent_id, phone (+94…), client_ref?, greeting?, context?, max_call_seconds?}`.
+  Returns `202 {call_id}`, or `409 line_busy` / `line_not_accepting`, or `400 invalid_phone`.
+- `DELETE /api/v1/landline/calls/{id}`
+- `GET /api/v1/landline/calls/{id}/recording?agent_id=…[&presign=1]`
+
+**Behaviour.**
+- A line that isn't accepting calls (minutes used up, cycle ended, agent offline) stays registered.
+  Inbound calls just ring and are logged as missed (D18).
+- A full line answers `486 Busy Here` (D25).
+- Only `+94` numbers can be dialled.
+- There is a hard cap per call, from the minutes left and the agent's limit.
+- No RTP for 30 s ends the call as `media_lost`.
+
+**Tests.**
+- `go test ./...` covers the codecs, resampler, gate, SIP UA (fake PBX), Pion loopback, capacity, watchdog, the line
+  manager, and the flag-off parity test.
+- `TestLandlineE2E` is opt-in and runs against the real PBX and Gemini. Run it as a separate process with a test
+  extension, never inside the production engine:
+  `LANDLINE_E2E=1 LANDLINE_E2E_LOOP=1 LANDLINE_E2E_DIAL=+94<line number> LANDLINE_EXTENSION=… LANDLINE_PASSWORD=… GEMINI_API_KEY=… ./server.test -test.run TestLandlineE2E -test.v`.
+  With the loop settings it dials the line's own number, so both legs run through this code.
+
+**Production rollout (§7.6).**
+1. Before restarting, check `GET /api/v1/calls` for calls in progress (a restart drops them, as today).
+2. Build from the tagged commit and keep the old binary:
+   `cp buildstart-calling-agent buildstart-calling-agent.prev` before replacing it.
+3. Deploy with `LANDLINE_ENABLED` unset. Verify WhatsApp on both platforms: every paired session back to `connected`,
+   an inbound AI call, an outbound/campaign call, messages and recordings. Let it run for 24 h.
+4. Add `LANDLINE_ENABLED=true`, `LANDLINE_ICE_INTERFACES=eth0`, `LANDLINE_UDP_PORT_MIN=40200` and
+   `LANDLINE_UDP_PORT_MAX=40300` to `.env`. Then restart at a quiet time and check `GET /api/v1/landline/status`.
+5. In the platform, turn on `feature_flags.landline` and enable one test account first.
+
+**Rollback.**
+- Remove `LANDLINE_ENABLED` (or set it to `false`) and `systemctl restart buildstart-calling-agent.service`.
+  Landline is then off and everything else is unchanged.
+- Or restore the previous binary: `cp buildstart-calling-agent.prev buildstart-calling-agent` and restart.
+
 ## Tests
 
 ```bash

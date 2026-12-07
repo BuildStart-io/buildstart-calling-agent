@@ -91,6 +91,8 @@ func main() {
 		os.Exit(1)
 	}
 
+	srv.startLandline(ctx) // no-op unless LANDLINE_ENABLED=true
+
 	httpSrv := &http.Server{Addr: *addr, Handler: srv.routes()}
 	go func() {
 		log.Info("HTTP server listening", "addr", *addr)

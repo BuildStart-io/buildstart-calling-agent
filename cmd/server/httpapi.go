@@ -116,6 +116,8 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /api/events", s.handleEvents)
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 
+	s.registerLandlineRoutes(mux) // no-op unless LANDLINE_ENABLED=true
+
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("SERVE_STATIC_CONSOLE")), "true") && s.staticDir != "" {
 		if _, err := os.Stat(s.staticDir); err == nil {
 			mux.Handle("/", http.FileServer(http.Dir(s.staticDir)))
