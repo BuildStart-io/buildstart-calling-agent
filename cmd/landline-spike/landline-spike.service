@@ -1,0 +1,25 @@
+# Phase 0 landline spike: a separate process, never part of buildstart-calling-agent.service.
+# Install: /opt/landline-spike/landline-spike (binary), /etc/landline-spike.env (chmod 600, root only).
+[Unit]
+Description=BuildStart landline spike (Phase 0, test extension only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+EnvironmentFile=/etc/landline-spike.env
+ExecStart=/opt/landline-spike/landline-spike
+Restart=no
+# Hard limits so the spike can never starve the production engine on the same host.
+MemoryMax=300M
+CPUQuota=50%
+TasksMax=200
+LimitNOFILE=4096
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
