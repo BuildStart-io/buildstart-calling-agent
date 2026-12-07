@@ -52,6 +52,9 @@ func TestLoopbackCallBothDirections(t *testing.T) {
 	if !strings.Contains(offer, "UDP/TLS/RTP/SAVPF") || !strings.Contains(offer, "a=fingerprint") || !strings.Contains(offer, "PCMU/8000") {
 		t.Fatalf("offer is not a WebRTC G.711 offer:\n%s", offer)
 	}
+	if !strings.Contains(offer, "a=setup:active") {
+		t.Fatal("outbound offers must make us the DTLS client")
+	}
 	if strings.Contains(strings.ToLower(offer), "opus") {
 		t.Fatal("only G.711 may be offered")
 	}
@@ -67,8 +70,8 @@ func TestLoopbackCallBothDirections(t *testing.T) {
 		t.Fatal(err)
 	}
 	var atCallee, atCaller energy
-	callee.OnAudio = atCallee.add
-	caller.OnAudio = atCaller.add
+	callee.SetOnAudio(atCallee.add)
+	caller.SetOnAudio(atCaller.add)
 	caller.StartSending(toneSource(440))
 	callee.StartSending(toneSource(1000))
 	deadline := time.Now().Add(10 * time.Second)
@@ -110,5 +113,57 @@ func TestDefaultCandidateFilled(t *testing.T) {
 	}
 	if withDefaultCandidate("v=0\r\nc=IN IP4 0.0.0.0\r\n") != "v=0\r\nc=IN IP4 0.0.0.0\r\n" {
 		t.Fatal("no candidates must leave SDP unchanged")
+	}
+}
+
+// The PBX may answer an outbound offer (PCMU, PCMA) with PCMA only (Sri Lanka is an A-law region).
+// Our audio must still reach it.
+func TestOutboundAnsweredWithPCMA(t *testing.T) {
+	t.Run("pcma_only", func(t *testing.T) { outboundPCMA(t, false) })
+	t.Run("pcma_preferred_both_listed", func(t *testing.T) { outboundPCMA(t, true) })
+}
+
+func outboundPCMA(t *testing.T, bothListed bool) {
+	eng, err := NewEngine(Config{IncludeLoopback: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	caller, offer, err := eng.Offer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer caller.Close()
+	alawOnly := strings.Replace(offer, "UDP/TLS/RTP/SAVPF 0 8", "UDP/TLS/RTP/SAVPF 8", 1)
+	alawOnly = strings.Replace(alawOnly, "a=rtpmap:0 PCMU/8000\r\n", "", 1)
+	callee, answer, err := eng.Answer(ctx, alawOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer callee.Close()
+	if !strings.Contains(answer, "UDP/TLS/RTP/SAVPF 8") {
+		t.Fatalf("answer should be PCMA only:\n%s", answer)
+	}
+	if bothListed { // like Cloud Telecom: "m=audio ... 8 0"
+		answer = strings.Replace(answer, "UDP/TLS/RTP/SAVPF 8", "UDP/TLS/RTP/SAVPF 8 0", 1)
+		answer = strings.Replace(answer, "a=rtpmap:8 PCMA/8000\r\n", "a=rtpmap:8 PCMA/8000\r\na=rtpmap:0 PCMU/8000\r\n", 1)
+	}
+	if err := caller.SetAnswer(answer); err != nil {
+		t.Fatal(err)
+	}
+	var atCallee, atCaller energy
+	callee.SetOnAudio(atCallee.add)
+	caller.SetOnAudio(atCaller.add)
+	caller.StartSending(toneSource(440))
+	callee.StartSending(toneSource(1000))
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) && (atCallee.loud.Load() <= 25 || atCaller.loud.Load() <= 25) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if atCallee.loud.Load() <= 25 || atCaller.loud.Load() <= 25 {
+		t.Fatalf("callee got %d loud frames, caller got %d", atCallee.loud.Load(), atCaller.loud.Load())
+	}
+	if caller.Stats().Codec != "audio/PCMA" {
+		t.Fatalf("caller codec %s", caller.Stats().Codec)
 	}
 }

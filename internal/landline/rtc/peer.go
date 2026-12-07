@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"regexp"
 	"runtime/debug"
@@ -15,6 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pion/dtls/v3"
+	"github.com/pion/interceptor"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 
@@ -30,7 +33,30 @@ type Config struct {
 	UDPPortMin      uint16 // 0 = any port
 	UDPPortMax      uint16
 	IncludeLoopback bool // tests only
-	Log             *slog.Logger
+	// Interfaces limits ICE to these interface names (e.g. ["eth0"]). Empty = every interface except
+	// container/virtual bridges (docker*, br-*, veth*, virbr*, cni*, flannel*), whose addresses would be NAT'd.
+	Interfaces []string
+	// OfferSetup is the DTLS a=setup we offer on outbound calls: "active" (default, we are the DTLS
+	// client as on inbound calls) or "actpass" (let the PBX choose).
+	OfferSetup string
+	Log        *slog.Logger
+}
+
+func interfaceAllowed(allow []string, name string) bool {
+	if len(allow) > 0 {
+		for _, a := range allow {
+			if a == name {
+				return true
+			}
+		}
+		return false
+	}
+	for _, p := range []string{"docker", "br-", "veth", "virbr", "cni", "flannel", "tailscale", "wg"} {
+		if strings.HasPrefix(name, p) {
+			return false
+		}
+	}
+	return true
 }
 
 // Engine builds peers with a fixed G.711-only codec set.
@@ -60,13 +86,22 @@ func NewEngine(cfg Config) (*Engine, error) {
 		}
 	}
 	s.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+	// Only AES_CM_128_HMAC_SHA1_80, the mandatory WebRTC profile. When the PBX is the DTLS client (our
+	// outbound calls) we choose the profile, and Pion would otherwise pick AES-GCM, which Asterisk builds
+	// can negotiate but not decrypt: the PBX then hears nothing from us while we still hear it.
+	s.SetSRTPProtectionProfiles(dtls.SRTP_AES128_CM_HMAC_SHA1_80)
 	s.SetIncludeLoopbackCandidate(cfg.IncludeLoopback)
+	s.SetInterfaceFilter(func(name string) bool {
+		return cfg.IncludeLoopback && name == "lo" || interfaceAllowed(cfg.Interfaces, name)
+	})
 	s.SetICETimeouts(10*time.Second, 25*time.Second, 2*time.Second)
 	log := cfg.Log
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Engine{api: webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithSettingEngine(s)), cfg: cfg, log: log}, nil
+	reg := &interceptor.Registry{}
+	reg.Add(g711FilterFactory{})
+	return &Engine{api: webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithSettingEngine(s), webrtc.WithInterceptorRegistry(reg)), cfg: cfg, log: log}, nil
 }
 
 // Stats are per-call media counters for end-of-call logging.
@@ -74,6 +109,7 @@ type Stats struct {
 	Codec              string `json:"codec"`
 	PacketsIn          uint64 `json:"packets_in"`
 	PacketsOut         uint64 `json:"packets_out"`
+	PacketsSkipped     uint64 `json:"packets_skipped"`
 	FirstRTPAfterMs    int64  `json:"first_rtp_after_ms"`
 	ICEState           string `json:"ice_state"`
 	SelectedCandidates string `json:"selected_pair,omitempty"`
@@ -88,8 +124,7 @@ type Peer struct {
 	log     *slog.Logger
 	created time.Time
 
-	// OnAudio receives decoded caller audio (8 kHz, 20 ms frames). Called from the RTP read goroutine.
-	OnAudio func(pcm []int16)
+	onAudio atomic.Pointer[func(pcm []int16)]
 	// OnFailed is called once if ICE/DTLS fails or disconnects for good.
 	OnFailed func(reason string)
 
@@ -97,6 +132,7 @@ type Peer struct {
 	firstRTP   atomic.Int64
 	packetsIn  atomic.Uint64
 	packetsOut atomic.Uint64
+	badPackets atomic.Uint64
 	failOnce   sync.Once
 	closeOnce  sync.Once
 	stop       chan struct{}
@@ -289,19 +325,23 @@ func (e *Engine) Offer(ctx context.Context) (*Peer, string, error) {
 		p.Close()
 		return nil, "", err
 	}
+	// Offer setup:active so we are always the DTLS client, as on inbound calls (where we answer active).
+	// The PBX then answers passive and Pion follows the remote's role.
+	if e.cfg.OfferSetup != "actpass" {
+		sdp = strings.ReplaceAll(sdp, "a=setup:actpass", "a=setup:active")
+	}
 	return p, sdp, nil
 }
 
 // SetAnswer applies the PBX's SDP answer to an outbound call. Call before StartSending.
+// The track's codec is switched to the PBX's preferred G.711 codec BEFORE the answer is applied: Pion
+// rejects an answer that lacks the track's codec, and a swap after the answer does not reach the wire.
 func (p *Peer) SetAnswer(answer string) error {
 	codec, err := pickCodec(answer)
 	if err != nil {
 		return err
 	}
-	if err := p.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}); err != nil {
-		return err
-	}
-	if codec != p.codec { // the PBX chose PCMA: send PCMA on a matching track
+	if codec != p.codec {
 		track, err := webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{MimeType: mimeFor(codec), ClockRate: 8000, Channels: 1}, "audio", "landline")
 		if err != nil {
 			return err
@@ -311,7 +351,7 @@ func (p *Peer) SetAnswer(answer string) error {
 		}
 		p.track, p.codec = track, codec
 	}
-	return nil
+	return p.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer})
 }
 
 func (p *Peer) readLoop(t *webrtc.TrackRemote) {
@@ -320,23 +360,45 @@ func (p *Peer) readLoop(t *webrtc.TrackRemote) {
 		codec = g711.PCMA
 	}
 	buf := make([]int16, 0, FrameSamples)
+	consecutiveErrs := 0
 	for {
 		pkt, _, err := t.ReadRTP()
 		if err != nil {
-			return
+			// A packet with a payload type that was never negotiated (Asterisk sends comfort noise, PT 13,
+			// even when it is not in the SDP) makes Pion return an error for THAT packet only; the track
+			// keeps its codec and the next audio packet reads normally. Ending the loop here silenced the
+			// caller for the rest of the call. Stop only when the track is really closed.
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) || p.closed() {
+				return
+			}
+			p.badPackets.Add(1)
+			if consecutiveErrs++; consecutiveErrs > 500 { // ~10 s of nothing but errors: give up
+				p.log.Warn("landline media read failing; stopping reader", "err", err)
+				return
+			}
+			continue
 		}
+		consecutiveErrs = 0
 		now := time.Now().UnixNano()
 		p.lastRTP.Store(now)
 		if p.firstRTP.Load() == 0 {
 			p.firstRTP.Store(now)
 		}
 		p.packetsIn.Add(1)
-		if p.OnAudio != nil && len(pkt.Payload) > 0 {
+		// Only G.711 audio: comfort noise (13) and DTMF events (101) are not speech.
+		if pkt.PayloadType != uint8(g711.PCMU) && pkt.PayloadType != uint8(g711.PCMA) {
+			continue
+		}
+		if fn := p.onAudio.Load(); fn != nil && len(pkt.Payload) > 0 {
 			buf = codec.Decode(buf[:0], pkt.Payload)
-			p.OnAudio(append([]int16(nil), buf...))
+			(*fn)(append([]int16(nil), buf...))
 		}
 	}
 }
+
+// SetOnAudio sets the receiver of decoded caller audio (8 kHz, 20 ms frames). It is called from the
+// RTP read goroutine and may be set at any time, including after media has started.
+func (p *Peer) SetOnAudio(fn func(pcm []int16)) { p.onAudio.Store(&fn) }
 
 // StartSending writes one 20 ms frame from next() every 20 ms until the peer is closed.
 // next must return exactly FrameSamples samples (silence when there is nothing to say).
@@ -370,7 +432,7 @@ func (p *Peer) SinceLastRTP() time.Duration {
 
 // Stats returns media counters.
 func (p *Peer) Stats() Stats {
-	s := Stats{Codec: mimeFor(p.codec), PacketsIn: p.packetsIn.Load(), PacketsOut: p.packetsOut.Load(), ICEState: p.pc.ICEConnectionState().String()}
+	s := Stats{Codec: mimeFor(p.codec), PacketsIn: p.packetsIn.Load(), PacketsOut: p.packetsOut.Load(), PacketsSkipped: p.badPackets.Load(), ICEState: p.pc.ICEConnectionState().String()}
 	if f := p.firstRTP.Load(); f > 0 {
 		s.FirstRTPAfterMs = (f - p.created.UnixNano()) / int64(time.Millisecond)
 	}

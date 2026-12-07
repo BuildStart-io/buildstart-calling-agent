@@ -23,6 +23,9 @@ type Config struct {
 	Expires   int // REGISTER expiry in seconds (default 300)
 	Register  bool
 	Log       *slog.Logger
+	// Trace, if set, sees every message sent ("out") or received ("in"). For debugging only; the
+	// UA never passes the password, but Authorization headers carry digest responses.
+	Trace func(dir string, m *Message)
 }
 
 // RegState is the registration status reported to the caller.
@@ -198,6 +201,9 @@ func (u *UA) readLoop(ctx context.Context, conn *Conn) error {
 		if err != nil {
 			return err
 		}
+		if u.cfg.Trace != nil {
+			u.safe("trace", func() { u.cfg.Trace("in", m) })
+		}
 		if m.IsRequest() {
 			go u.safe("handleRequest", func() { u.handleRequest(ctx, m) })
 			continue
@@ -222,6 +228,9 @@ func (u *UA) send(ctx context.Context, m *Message) error {
 	u.mu.Unlock()
 	if c == nil {
 		return errNoConn
+	}
+	if u.cfg.Trace != nil {
+		u.safe("trace", func() { u.cfg.Trace("out", m) })
 	}
 	return c.Send(ctx, m)
 }

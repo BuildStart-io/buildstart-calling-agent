@@ -15,12 +15,17 @@
 //	SPIKE_MAX_CALLS      max simultaneous calls on the line (default 1; extra callers get 486 Busy Here)
 //	SPIKE_MAX_CALL_SECONDS  hard cap per call (default 120)
 //	SPIKE_UDP_PORT_MIN / SPIKE_UDP_PORT_MAX  Pion UDP range (default 40000-40100)
+//	LANDLINE_ICE_INTERFACES  e.g. eth0 (default: all but docker/bridge/veth interfaces)
+//	LANDLINE_OFFER_SETUP     active (default) | actpass: DTLS role offered on outbound calls
+//	SPIKE_SIP_TRACE      true = log SIP start lines and SDP media lines (never auth headers)
 //	SPIKE_HTTP_ADDR      default 127.0.0.1:8099 (GET /status, POST /dial {"phone":"+94XXXXXXXXX"})
 //	GEMINI_API_KEY, GEMINI_LIVE_MODEL, SPIKE_VOICE, SPIKE_PROMPT, SPIKE_GREETING   for SPIKE_MODE=gemini
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -28,6 +33,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -82,6 +88,9 @@ func envInt(k string, def int) int {
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if len(os.Args) > 1 && os.Args[1] == "selftest" {
+		os.Exit(runSelfTest(log))
+	}
 	ext, pass := env("LANDLINE_EXTENSION", ""), os.Getenv("LANDLINE_PASSWORD")
 	if ext == "" || pass == "" {
 		log.Error("LANDLINE_EXTENSION and LANDLINE_PASSWORD are required")
@@ -91,6 +100,8 @@ func main() {
 		ICEServers: []webrtc.ICEServer{{URLs: []string{env("LANDLINE_STUN", "stun:stun.l.google.com:19302")}}},
 		UDPPortMin: uint16(envInt("SPIKE_UDP_PORT_MIN", 40000)),
 		UDPPortMax: uint16(envInt("SPIKE_UDP_PORT_MAX", 40100)),
+		Interfaces: splitList(env("LANDLINE_ICE_INTERFACES", "")),
+		OfferSetup: env("LANDLINE_OFFER_SETUP", "active"),
 		Log:        log,
 	})
 	if err != nil {
@@ -106,10 +117,14 @@ func main() {
 		log.Error("SPIKE_MODE=gemini needs GEMINI_API_KEY")
 		os.Exit(2)
 	}
-	s.ua = sip.NewUA(sip.Config{
+	sipCfg := sip.Config{
 		WSSURL: env("LANDLINE_WSS_URL", "wss://pbx01.cloudtelecom.lk:8089/ws"), Domain: s.domain,
 		Extension: ext, Password: pass, Register: true, Log: log,
-	})
+	}
+	if env("SPIKE_SIP_TRACE", "") == "true" {
+		sipCfg.Trace = traceSIP(log)
+	}
+	s.ua = sip.NewUA(sipCfg)
 	s.ua.OnRegState = func(st sip.RegState) {
 		s.registered.Store(st.Registered)
 		if st.Err != nil {
@@ -128,6 +143,35 @@ func main() {
 	log.Info("landline spike starting", "ext", ext, "domain", s.domain, "mode", s.mode, "accepting", s.accepting, "max_calls", s.maxCalls)
 	s.ua.Run(ctx)
 	log.Info("landline spike stopped")
+}
+
+func splitList(v string) []string {
+	var out []string
+	for _, p := range strings.Split(v, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// traceSIP logs the start line, CSeq, status and the SDP lines that matter for media (never auth headers).
+func traceSIP(log *slog.Logger) func(string, *sip.Message) {
+	return func(dir string, m *sip.Message) {
+		first := m.Method + " " + m.RequestURI
+		if !m.IsRequest() {
+			first = strconv.Itoa(m.StatusCode) + " " + m.Reason
+		}
+		var sdp []string
+		for _, ln := range strings.Split(string(m.Body), "\n") {
+			ln = strings.TrimSpace(ln)
+			if strings.HasPrefix(ln, "c=") || strings.HasPrefix(ln, "m=") || ln == "a=sendrecv" || ln == "a=sendonly" ||
+				ln == "a=recvonly" || ln == "a=inactive" || strings.HasPrefix(ln, "a=setup") || strings.HasPrefix(ln, "a=ice-ufrag") {
+				sdp = append(sdp, ln)
+			}
+		}
+		log.Info("sip", "dir", dir, "line", first, "cseq", m.Get("CSeq"), "call_id", m.Get("Call-ID"), "sdp", strings.Join(sdp, " | "))
+	}
 }
 
 func (s *spike) reserve() bool {
@@ -249,20 +293,20 @@ func (s *spike) wireAudio(log *slog.Logger, peer *rtc.Peer, caller string) (func
 	switch s.mode {
 	case "echo": // caller hears themselves ~200 ms later: proves both media directions by ear
 		play := audio.NewPlayout(2)
-		peer.OnAudio = func(pcm []int16) { play.Push(audio.Int16ToFloat(nil, pcm)) }
+		peer.SetOnAudio(func(pcm []int16) { play.Push(audio.Int16ToFloat(nil, pcm)) })
 		return func() []int16 { return audio.FloatToInt16(nil, play.Frame(rtc.FrameSamples)) }, func() {}
 	case "gemini":
 		return s.wireGemini(log, peer, caller)
 	default: // tone: 440 Hz beeps, 1 s on / 1 s off; logs inbound audio level once per second
 		var n int
 		var level atomic.Int64
-		peer.OnAudio = func(pcm []int16) {
+		peer.SetOnAudio(func(pcm []int16) {
 			var e float64
 			for _, v := range pcm {
 				e += float64(v) * float64(v)
 			}
 			level.Store(int64(math.Sqrt(e / float64(len(pcm)))))
-		}
+		})
 		return func() []int16 {
 			out := make([]int16, rtc.FrameSamples)
 			for i := range out {
@@ -294,15 +338,103 @@ func (s *spike) wireGemini(log *slog.Logger, peer *rtc.Peer, caller string) (fun
 	}
 	gl.OnInterrupt = play.Flush
 	gl.OnTranscript = func(m agent.TranscriptMessage) { log.Info("transcript", "role", m.Role, "text", m.Text) }
+	rec := newRecorder(env("SPIKE_RECORD_DIR", ""))
 	var up audio.Upsampler // only used from the RTP read goroutine
-	peer.OnAudio = func(pcm []int16) { gl.FeedCallerAudio(up.Process(nil, audio.Int16ToFloat(nil, pcm))) }
+	var gate audio.NoiseGate
+	var echo audio.EchoGuard
+	useGate := env("LANDLINE_NOISE_GATE", "true") != "false"
+	useEcho := env("LANDLINE_ECHO_GUARD", "true") != "false"
+	peer.SetOnAudio(func(pcm []int16) {
+		rec.add(0, pcm)
+		if useGate {
+			pcm = gate.Process(pcm)
+		}
+		if useEcho {
+			pcm = echo.Near(pcm)
+		}
+		rec.add(1, pcm)
+		gl.FeedCallerAudio(up.Process(nil, audio.Int16ToFloat(nil, pcm)))
+	})
 	go s.safe("geminiStart", func() {
 		if err := gl.Start(); err != nil {
 			log.Error("gemini start", "err", err)
 		}
 	})
 	gl.TriggerGreeting()
-	return func() []int16 { return audio.FloatToInt16(nil, play.Frame(rtc.FrameSamples)) }, gl.Close
+	src := func() []int16 {
+		f := audio.FloatToInt16(nil, play.Frame(rtc.FrameSamples))
+		echo.Far(f)
+		rec.add(2, f)
+		return f
+	}
+	return src, func() {
+		gl.Close()
+		if path, err := rec.save(); err != nil {
+			log.Error("recording not saved", "err", err)
+		} else if path != "" {
+			log.Info("diagnostic recording saved", "prefix", path)
+		}
+	}
+}
+
+// recorder keeps three 8 kHz tracks aligned to wall-clock time (gaps, e.g. PBX silence suppression,
+// are filled with silence): 0 = raw line audio, 1 = what Gemini hears, 2 = what the line receives.
+// Disabled unless SPIKE_RECORD_DIR is set. Files are written 0600.
+type recorder struct {
+	dir     string
+	mu      sync.Mutex
+	tracks  [3][]int16
+	started time.Time
+}
+
+var recNames = [3]string{"line-in-raw", "heard-by-gemini", "sent-to-line"}
+
+func newRecorder(dir string) *recorder { return &recorder{dir: dir, started: time.Now()} }
+
+func (r *recorder) add(track int, pcm []int16) {
+	if r.dir == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t := &r.tracks[track]
+	end := int(time.Since(r.started).Seconds()*8000) - len(pcm)
+	if end > len(*t) && end-len(*t) < 8000*10 { // pad a gap with silence (bounded)
+		*t = append(*t, make([]int16, end-len(*t))...)
+	}
+	if len(*t) < 8000*300 {
+		*t = append(*t, pcm...)
+	}
+}
+
+func (r *recorder) save() (string, error) {
+	if r.dir == "" {
+		return "", nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	prefix := filepath.Join(r.dir, r.started.UTC().Format("20060102T150405"))
+	for i, name := range recNames {
+		if err := writeWAV(prefix+"-"+name+"-8k.wav", 8000, r.tracks[i]); err != nil {
+			return "", err
+		}
+	}
+	return prefix, nil
+}
+
+func writeWAV(path string, rate int, pcm []int16) error {
+	var b bytes.Buffer
+	n := len(pcm) * 2
+	b.WriteString("RIFF")
+	_ = binary.Write(&b, binary.LittleEndian, uint32(36+n))
+	b.WriteString("WAVEfmt ")
+	for _, v := range []any{uint32(16), uint16(1), uint16(1), uint32(rate), uint32(rate * 2), uint16(2), uint16(16)} {
+		_ = binary.Write(&b, binary.LittleEndian, v)
+	}
+	b.WriteString("data")
+	_ = binary.Write(&b, binary.LittleEndian, uint32(n))
+	_ = binary.Write(&b, binary.LittleEndian, pcm)
+	return os.WriteFile(path, b.Bytes(), 0o600)
 }
 
 // dial places one outbound call to a Sri Lankan number.

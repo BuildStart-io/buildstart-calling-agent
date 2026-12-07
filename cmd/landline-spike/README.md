@@ -23,6 +23,9 @@ SPIKE_MODE=tone            # tone | echo | gemini
 SPIKE_UDP_PORT_MIN=40000
 SPIKE_UDP_PORT_MAX=40100
 SPIKE_HTTP_ADDR=127.0.0.1:8099
+LANDLINE_ICE_INTERFACES=eth0   # production host: never offer docker bridge addresses
+# LANDLINE_OFFER_SETUP=active  # DTLS role on outbound calls (active | actpass)
+# SPIKE_SIP_TRACE=true         # SIP start lines + SDP media lines, no auth headers
 # GEMINI_API_KEY=...       # only for SPIKE_MODE=gemini
 ```
 ```

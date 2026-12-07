@@ -20,6 +20,9 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+# Optional diagnostic recordings (SPIKE_RECORD_DIR=/var/lib/landline-spike), mode 0700.
+StateDirectory=landline-spike
+StateDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target
