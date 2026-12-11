@@ -21,7 +21,7 @@ type ToolInvocationRecord struct {
 type activeCall struct {
 	cm                *call.CallManager
 	bridge            *Bridge
-	geminiLive        *agent.GeminiLiveAgent
+	voiceAgent        agent.VoiceAgent // Gemini Live, or ElevenLabs for local-market agents
 	callbackJID       types.JID
 	peerNum           string
 	callDirection     string

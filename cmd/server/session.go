@@ -91,6 +91,12 @@ func (s *Session) buildCallPrompt(cfg AgentConfigRow, peerNum, direction, callCo
 	if s.platform != "global" && strings.TrimSpace(callContext) == "" {
 		return cfg.BusinessPrompt
 	}
+	return s.buildCallContext(cfg, peerNum, direction, callContext) + cfg.BusinessPrompt
+}
+
+// buildCallContext is the [LIVE CALL CONTEXT] block that buildCallPrompt puts before the business prompt. ElevenLabs
+// agents hold the business prompt themselves and receive this block as the live_call_context dynamic variable.
+func (s *Session) buildCallContext(cfg AgentConfigRow, peerNum, direction, callContext string) string {
 	tzName := strings.TrimSpace(cfg.Timezone)
 	if tzName == "" {
 		tzName = "UTC"
@@ -116,8 +122,28 @@ func (s *Session) buildCallPrompt(cfg AgentConfigRow, peerNum, direction, callCo
 		b.WriteByte('\n')
 	}
 	b.WriteString("[END LIVE CALL CONTEXT]\n\n")
-	b.WriteString(cfg.BusinessPrompt)
 	return b.String()
+}
+
+// midCallApology is what the Gemini fallback says first when the line to ElevenLabs drops during a call, in the
+// language of the agent's own greeting (Sinhala script → Sinhala).
+func midCallApology(greeting string) string {
+	for _, r := range greeting {
+		if r >= 0x0D80 && r <= 0x0DFF {
+			return "සමාවෙන්න, ලයින් එක පොඩ්ඩක් කැඩුණා. අපි කතා කරමින් හිටපු දේ දිගටම කරගෙන යමු."
+		}
+	}
+	return "Sorry, the line dropped for a moment. Let's carry on."
+}
+
+// midCallContext tells the Gemini fallback what was already said, so it continues the same conversation.
+func midCallContext(transcript string) string {
+	t := strings.TrimSpace(transcript)
+	if t == "" {
+		return ""
+	}
+	return "\n\n[CONVERSATION SO FAR]\nThe line to the previous voice dropped and you are now continuing the SAME call. " +
+		"Do not greet again or repeat questions already answered. What was said so far:\n" + t + "\n[END CONVERSATION SO FAR]\n"
 }
 
 type OutboundCallOptions struct {
@@ -192,7 +218,13 @@ func (s *Session) createCall(callID, peerNum, direction string, preloaded *Agent
 
 		rawKey := geminiAPIKeyForPlatform(s.platform)
 		if rawKey != "" {
+			// Local-market agents can talk through ElevenLabs: voice_model "elevenlabs:<agent id>:<fallback Gemini voice>".
+			// Every other config takes the Gemini path below exactly as before.
+			elAgentID, elFallbackVoice, isElevenLabs := agent.ParseElevenLabsVoiceModel(cfg.VoiceModel)
 			voice := strings.TrimSpace(cfg.VoiceModel)
+			if isElevenLabs {
+				voice = elFallbackVoice
+			}
 			if voice == "" || strings.HasPrefix(voice, "dialog-") || strings.HasPrefix(voice, "piper-") || strings.HasPrefix(voice, "models/") {
 				voice = "Aoede"
 			}
@@ -202,66 +234,101 @@ func (s *Session) createCall(callID, peerNum, direction string, preloaded *Agent
 			}
 
 			prompt := s.buildCallPrompt(cfg, peerNum, direction, opts.Context)
-			gl := agent.NewGeminiLiveAgent(rawKey, model, voice, prompt, effectiveGreeting, s.log.With("call_id", callID))
 
+			var tools []agent.ToolDeclaration
+			toolsOK := false
 			if len(cfg.ToolsJSON) > 0 && string(cfg.ToolsJSON) != "null" {
-				var tools []agent.ToolDeclaration
 				if err := json.Unmarshal(cfg.ToolsJSON, &tools); err != nil {
 					s.log.Warn("failed to parse tools_json for call", "call_id", callID, "err", err)
 				} else if len(tools) > 0 {
-					gl.SetTools(tools)
-					gl.OnToolCall = func(ctx context.Context, fc agent.FunctionCall) (map[string]any, error) {
-						tStart := time.Now()
-						if fc.Name == "end_call" {
-							res := map[string]any{"status": "ending_call"}
-							ac.recordToolInvocation(ToolInvocationRecord{
-								Name:       fc.Name,
-								Args:       fc.Args,
-								Result:     res,
-								DurationMs: time.Since(tStart).Milliseconds(),
-							})
-							go func() {
-								deadline := time.Now().Add(2500 * time.Millisecond)
-								time.Sleep(400 * time.Millisecond)
-								for time.Now().Before(deadline) {
-									if !gl.IsModelSpeaking() {
-										break
-									}
-									time.Sleep(100 * time.Millisecond)
-								}
-								s.terminateCall(callID, core.EndCallReasonUserEnded)
-							}()
-							return res, nil
-						}
-
-						peerJID := ac.callbackJID
-						res, err := s.invokePlatformTool(ctx, callID, ac.peerNum, peerJID, ac.clientRef, fc.ID, fc.Name, fc.Args)
-						rec := ToolInvocationRecord{
-							Name:       fc.Name,
-							Args:       fc.Args,
-							Result:     res,
-							DurationMs: time.Since(tStart).Milliseconds(),
-						}
-						if err != nil {
-							rec.Error = err.Error()
-						}
-						ac.recordToolInvocation(rec)
-						return res, err
-					}
+					toolsOK = true
 				}
 			}
+			onToolCall := func(ctx context.Context, fc agent.FunctionCall) (map[string]any, error) {
+				tStart := time.Now()
+				if fc.Name == "end_call" {
+					res := map[string]any{"status": "ending_call"}
+					ac.recordToolInvocation(ToolInvocationRecord{
+						Name:       fc.Name,
+						Args:       fc.Args,
+						Result:     res,
+						DurationMs: time.Since(tStart).Milliseconds(),
+					})
+					go func() {
+						va := ac.voiceAgent
+						deadline := time.Now().Add(agent.GoodbyeWait(va))
+						time.Sleep(400 * time.Millisecond)
+						for time.Now().Before(deadline) {
+							if !va.IsModelSpeaking() {
+								break
+							}
+							time.Sleep(100 * time.Millisecond)
+						}
+						s.terminateCall(callID, core.EndCallReasonUserEnded)
+					}()
+					return res, nil
+				}
 
-			gl.FeedAudio = func(pcm []float32) {
+				peerJID := ac.callbackJID
+				res, err := s.invokePlatformTool(ctx, callID, ac.peerNum, peerJID, ac.clientRef, fc.ID, fc.Name, fc.Args)
+				rec := ToolInvocationRecord{
+					Name:       fc.Name,
+					Args:       fc.Args,
+					Result:     res,
+					DurationMs: time.Since(tStart).Milliseconds(),
+				}
+				if err != nil {
+					rec.Error = err.Error()
+				}
+				ac.recordToolInvocation(rec)
+				return res, err
+			}
+			feed := func(pcm []float32) {
 				ac.PushAudio(pcm)
 			}
-			gl.OnInterrupt = func() {
+			onInterrupt := func() {
 				ac.cm.FlushCapturedPCM()
 			}
-			gl.OnTranscript = func(msg agent.TranscriptMessage) {
+			onTranscript := func(msg agent.TranscriptMessage) {
 				s.mgr.broker.emitAgentTranscript(s.id, callID, msg.Role, msg.Text, msg.Timestamp)
 			}
+			newGemini := func(greeting, promptText string) *agent.GeminiLiveAgent {
+				gl := agent.NewGeminiLiveAgent(rawKey, model, voice, promptText, greeting, s.log.With("call_id", callID))
+				if toolsOK {
+					gl.SetTools(tools)
+					gl.OnToolCall = onToolCall
+				}
+				gl.SetAudioCallbacks(feed, onInterrupt, onTranscript)
+				return gl
+			}
 
-			ac.geminiLive = gl
+			elKey := strings.TrimSpace(os.Getenv("ELEVENLABS_API_KEY"))
+			if isElevenLabs && elKey == "" {
+				s.log.Warn("agent uses ElevenLabs but ELEVENLABS_API_KEY is not set; using the Gemini fallback voice", "call_id", callID)
+			}
+			if isElevenLabs && elKey != "" {
+				ea := agent.NewElevenLabsAgent(agent.ElevenLabsConfig{
+					APIKey:  elKey,
+					AgentID: elAgentID,
+					DynamicVariables: map[string]string{
+						"live_call_context": s.buildCallContext(cfg, peerNum, direction, opts.Context),
+						"first_message":     effectiveGreeting,
+					},
+					DeferStart: direction != "inbound",
+				}, s.log.With("call_id", callID))
+				ea.OnToolCall = onToolCall
+				ea.SetAudioCallbacks(feed, onInterrupt, onTranscript)
+				ea.Fallback = func(midCall bool, transcript string) agent.VoiceAgent {
+					s.mgr.broker.recordCallEvent(callID, "voice_fallback", "ElevenLabs unavailable; continuing with the Gemini voice", fmt.Sprintf("mid_call=%v", midCall))
+					if midCall {
+						return newGemini(midCallApology(effectiveGreeting), prompt+midCallContext(transcript))
+					}
+					return newGemini(effectiveGreeting, prompt)
+				}
+				ac.voiceAgent = ea
+			} else {
+				ac.voiceAgent = newGemini(effectiveGreeting, prompt)
+			}
 		}
 	}
 
@@ -283,8 +350,8 @@ func (s *Session) startDurationTimers(callID string, ac *activeCall) {
 	if ac.maxCallSeconds >= 60 {
 		warnDelay := cutoffDur - 30*time.Second
 		ac.warnTimer = time.AfterFunc(warnDelay, func() {
-			if ac.geminiLive != nil {
-				ac.geminiLive.SendSystemCue("Polite system reminder: you have about 30 seconds remaining before the maximum call duration limit. Wrap up smoothly and say goodbye.")
+			if ac.voiceAgent != nil {
+				ac.voiceAgent.SendSystemCue("Polite system reminder: you have about 30 seconds remaining before the maximum call duration limit. Wrap up smoothly and say goodbye.")
 			}
 		})
 	}
@@ -321,8 +388,8 @@ func (s *Session) wireCall(cm *call.CallManager, callID string) {
 					ac.recorder = nil
 					go uploadCallRecording(context.Background(), rec, s.platform, s.id, s.mgr.store, s.mgr.outbox, s.log)
 				}
-				if ac.geminiLive != nil {
-					ac.geminiLive.Close()
+				if ac.voiceAgent != nil {
+					ac.voiceAgent.Close()
 				}
 			}
 			s.removeCall(c.CallID)
@@ -363,8 +430,8 @@ func (s *Session) wireCall(cm *call.CallManager, callID string) {
 				if ac.recorder == nil {
 					ac.recorder = newCallAudioRecorder(c.CallID, s.businessID, s.log.With("call_id", c.CallID))
 				}
-				if ac.geminiLive != nil {
-					ac.geminiLive.TriggerGreeting()
+				if ac.voiceAgent != nil {
+					ac.voiceAgent.TriggerGreeting()
 				}
 				s.startDurationTimers(c.CallID, ac)
 			}
@@ -378,6 +445,7 @@ func (s *Session) wireCall(cm *call.CallManager, callID string) {
 		var callbackJID types.JID
 		var clientRef string
 		var toolInvocations []ToolInvocationRecord
+		var voiceStats map[string]any
 		if ac, ok := s.reg.get(c.CallID); ok {
 			ac.cancelDurationTimers()
 			callbackJID = ac.callbackJID
@@ -389,9 +457,10 @@ func (s *Session) wireCall(cm *call.CallManager, callID string) {
 				ac.recorder = nil
 				go uploadCallRecording(context.Background(), rec, s.platform, s.id, s.mgr.store, s.mgr.outbox, s.log)
 			}
-			if ac.geminiLive != nil {
-				hadConversation = ac.geminiLive.HasSpokenWithPeer()
-				ac.geminiLive.Close()
+			if ac.voiceAgent != nil {
+				hadConversation = ac.voiceAgent.HasSpokenWithPeer()
+				voiceStats = agent.CallVoiceStats(ac.voiceAgent)
+				ac.voiceAgent.Close()
 			}
 		}
 
@@ -436,6 +505,9 @@ func (s *Session) wireCall(cm *call.CallManager, callID string) {
 					}
 					if clientRef != "" {
 						payload["client_ref"] = clientRef
+					}
+					if voiceStats != nil { // ElevenLabs calls only
+						payload["voice"] = voiceStats
 					}
 					s.enqueueGlobalEvent(context.Background(), s.id+":"+resolvedPeer.String(), "call.completed", payload)
 				}
@@ -523,8 +595,8 @@ func (s *Session) wireCall(cm *call.CallManager, callID string) {
 			ac.recorder.RecordCallerPCM(pcm16)
 		}
 
-		if ac.geminiLive != nil && ac.geminiLive.IsEnabled() {
-			ac.geminiLive.FeedCallerAudio(pcm16)
+		if ac.voiceAgent != nil && ac.voiceAgent.IsEnabled() {
+			ac.voiceAgent.FeedCallerAudio(pcm16)
 		}
 		if ac.bridge != nil {
 			_ = ac.bridge.WritePCM(pcm16)
@@ -555,9 +627,9 @@ func (s *Session) startOutgoingWithOptions(ctx context.Context, peer types.JID, 
 	cm := s.createCall(callID, peerNum, dir, preloaded, opts)
 	if ac, ok := s.reg.get(callID); ok {
 		ac.callbackJID = peer
-		if ac.geminiLive != nil && ac.geminiLive.IsEnabled() {
+		if ac.voiceAgent != nil && ac.voiceAgent.IsEnabled() {
 			go func() {
-				if err := ac.geminiLive.Start(); err != nil {
+				if err := ac.voiceAgent.Start(); err != nil {
 					s.log.Error("failed to pre-warm Gemini Live for outbound call", "err", err)
 				}
 			}()
@@ -694,10 +766,10 @@ func (s *Session) onIncomingOffer(ctx context.Context, evt *events.CallOffer) {
 		s.log.Info("auto-answering incoming WhatsApp call after 1.2s ring", "call_id", callID)
 		go func() {
 			if ac, ok := s.reg.get(callID); ok {
-				if ac.geminiLive != nil && ac.geminiLive.IsEnabled() {
+				if ac.voiceAgent != nil && ac.voiceAgent.IsEnabled() {
 					s.mgr.broker.recordCallEvent(callID, "gemini_prewarm", "AI Voice Agent pre-warming Gemini Live WebSocket during ring", "")
 					go func() {
-						if err := ac.geminiLive.Start(); err != nil {
+						if err := ac.voiceAgent.Start(); err != nil {
 							s.log.Error("failed to pre-warm Gemini Live during ring", "err", err)
 						}
 					}()

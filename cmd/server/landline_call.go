@@ -348,6 +348,11 @@ func (ls *landlineService) placeCall(c *landlineCall, cfg AgentConfigRow, settin
 
 // landlinePrompt mirrors the global live-call context block (buildCallPrompt in session.go, not shared on purpose: D28).
 func landlinePrompt(cfg AgentConfigRow, phone, direction, callContext string) string {
+	return landlineContext(cfg, phone, direction, callContext) + cfg.BusinessPrompt
+}
+
+// landlineContext is the [LIVE CALL CONTEXT] block of landlinePrompt (ElevenLabs agents receive it as a variable).
+func landlineContext(cfg AgentConfigRow, phone, direction, callContext string) string {
 	tzName := strings.TrimSpace(cfg.Timezone)
 	if tzName == "" {
 		tzName = "Asia/Colombo"
@@ -365,16 +370,20 @@ func landlinePrompt(cfg AgentConfigRow, phone, direction, callContext string) st
 		b.WriteByte('\n')
 	}
 	b.WriteString("[END LIVE CALL CONTEXT]\n\n")
-	b.WriteString(cfg.BusinessPrompt)
 	return b.String()
 }
 
-func (c *landlineCall) buildAgent(cfg AgentConfigRow, opts landlineCallOptions, maxSec int) *agent.GeminiLiveAgent {
+func (c *landlineCall) buildAgent(cfg AgentConfigRow, opts landlineCallOptions, maxSec int) agent.VoiceAgent {
 	greeting := cfg.GreetingMessage
 	if g := strings.TrimSpace(opts.Greeting); g != "" {
 		greeting = g
 	}
+	// Local-market agents can talk through ElevenLabs (voice_model "elevenlabs:<agent id>:<fallback Gemini voice>").
+	elAgentID, elFallbackVoice, isElevenLabs := agent.ParseElevenLabsVoiceModel(cfg.VoiceModel)
 	voice := strings.TrimSpace(cfg.VoiceModel)
+	if isElevenLabs {
+		voice = elFallbackVoice
+	}
 	if voice == "" || strings.HasPrefix(voice, "dialog-") || strings.HasPrefix(voice, "piper-") || strings.HasPrefix(voice, "models/") {
 		voice = "Aoede"
 	}
@@ -382,44 +391,80 @@ func (c *landlineCall) buildAgent(cfg AgentConfigRow, opts landlineCallOptions, 
 	if model == "" {
 		model = "models/gemini-3.1-flash-live-preview"
 	}
-	gl := agent.NewGeminiLiveAgent(geminiAPIKeyForPlatform("global"), model, voice,
-		landlinePrompt(cfg, c.phone, c.direction, opts.Context), greeting, c.log)
+	prompt := landlinePrompt(cfg, c.phone, c.direction, opts.Context)
+
+	var tools []agent.ToolDeclaration
+	toolsOK := false
 	if len(cfg.ToolsJSON) > 0 && string(cfg.ToolsJSON) != "null" {
-		var tools []agent.ToolDeclaration
 		if err := json.Unmarshal(cfg.ToolsJSON, &tools); err != nil {
 			c.log.Warn("landline: bad tools_json", "err", err)
 		} else if len(tools) > 0 {
-			gl.SetTools(tools)
-			gl.OnToolCall = func(ctx context.Context, fc agent.FunctionCall) (map[string]any, error) {
-				start := time.Now()
-				var res map[string]any
-				var err error
-				if fc.Name == "end_call" {
-					res = map[string]any{"status": "ending_call"}
-					go func() { // let the goodbye finish, then hang up
-						deadline := time.Now().Add(2500 * time.Millisecond)
-						time.Sleep(400 * time.Millisecond)
-						for time.Now().Before(deadline) && gl.IsModelSpeaking() {
-							time.Sleep(100 * time.Millisecond)
-						}
-						time.Sleep(600 * time.Millisecond) // audio still queued in the playout buffer
-						c.hangup()
-					}()
-				} else {
-					res, err = c.ls.invokeTool(ctx, c, fc.ID, fc.Name, fc.Args)
-				}
-				rec := ToolInvocationRecord{Name: fc.Name, Args: fc.Args, Result: res, DurationMs: time.Since(start).Milliseconds()}
-				if err != nil {
-					rec.Error = err.Error()
-				}
-				c.mu.Lock()
-				c.tools = append(c.tools, rec)
-				c.mu.Unlock()
-				return res, err
-			}
+			toolsOK = true
 		}
 	}
-	return gl
+	var va agent.VoiceAgent // set below, before any tool call can arrive
+	onToolCall := func(ctx context.Context, fc agent.FunctionCall) (map[string]any, error) {
+		start := time.Now()
+		var res map[string]any
+		var err error
+		if fc.Name == "end_call" {
+			res = map[string]any{"status": "ending_call"}
+			go func() { // let the goodbye finish, then hang up
+				deadline := time.Now().Add(agent.GoodbyeWait(va))
+				time.Sleep(400 * time.Millisecond)
+				for time.Now().Before(deadline) && va.IsModelSpeaking() {
+					time.Sleep(100 * time.Millisecond)
+				}
+				time.Sleep(600 * time.Millisecond) // audio still queued in the playout buffer
+				c.hangup()
+			}()
+		} else {
+			res, err = c.ls.invokeTool(ctx, c, fc.ID, fc.Name, fc.Args)
+		}
+		rec := ToolInvocationRecord{Name: fc.Name, Args: fc.Args, Result: res, DurationMs: time.Since(start).Milliseconds()}
+		if err != nil {
+			rec.Error = err.Error()
+		}
+		c.mu.Lock()
+		c.tools = append(c.tools, rec)
+		c.mu.Unlock()
+		return res, err
+	}
+	newGemini := func(greet, promptText string) *agent.GeminiLiveAgent {
+		gl := agent.NewGeminiLiveAgent(geminiAPIKeyForPlatform("global"), model, voice, promptText, greet, c.log)
+		if toolsOK {
+			gl.SetTools(tools)
+			gl.OnToolCall = onToolCall
+		}
+		return gl
+	}
+
+	elKey := strings.TrimSpace(os.Getenv("ELEVENLABS_API_KEY"))
+	if isElevenLabs && elKey == "" {
+		c.log.Warn("landline agent uses ElevenLabs but ELEVENLABS_API_KEY is not set; using the Gemini fallback voice")
+	}
+	if isElevenLabs && elKey != "" {
+		ea := agent.NewElevenLabsAgent(agent.ElevenLabsConfig{
+			APIKey:  elKey,
+			AgentID: elAgentID,
+			DynamicVariables: map[string]string{
+				"live_call_context": landlineContext(cfg, c.phone, c.direction, opts.Context),
+				"first_message":     greeting,
+			},
+			DeferStart: c.direction != "inbound",
+		}, c.log)
+		ea.OnToolCall = onToolCall
+		ea.Fallback = func(midCall bool, transcript string) agent.VoiceAgent {
+			if midCall {
+				return newGemini(midCallApology(greeting), prompt+midCallContext(transcript))
+			}
+			return newGemini(greeting, prompt)
+		}
+		va = ea
+		return va
+	}
+	va = newGemini(greeting, prompt)
+	return va
 }
 
 // invokeTool is the landline copy of Session.invokePlatformTool (same tool.invoke contract on the global tools URL).
@@ -478,7 +523,7 @@ func (ls *landlineService) invokeTool(ctx context.Context, c *landlineCall, invo
 }
 
 // runCall wires audio between the line and Gemini, establishes the call, supervises it and reports the result.
-func (ls *landlineService) runCall(c *landlineCall, sc *sip.Call, peer *rtc.Peer, gl *agent.GeminiLiveAgent, maxSec int, establish func() error) {
+func (ls *landlineService) runCall(c *landlineCall, sc *sip.Call, peer *rtc.Peer, gl agent.VoiceAgent, maxSec int, establish func() error) {
 	if c.direction == "inbound" {
 		ls.track(c)
 		defer ls.untrack(c.id)
@@ -489,15 +534,13 @@ func (ls *landlineService) runCall(c *landlineCall, sc *sip.Call, peer *rtc.Peer
 	play := audio.NewPlayout(30)
 	var downMu sync.Mutex
 	var down audio.Downsampler
-	gl.FeedAudio = func(pcm16k []float32) {
+	gl.SetAudioCallbacks(func(pcm16k []float32) {
 		rec.RecordAgentPCM(pcm16k)
 		downMu.Lock()
 		out := down.Process(nil, pcm16k)
 		downMu.Unlock()
 		play.Push(out)
-	}
-	gl.OnInterrupt = play.Flush
-	gl.OnTranscript = c.addTranscript
+	}, play.Flush, c.addTranscript)
 
 	// RTP → noise gate → echo guard → 16 kHz → Gemini. The recording keeps the raw line audio.
 	var up, upRec audio.Upsampler
@@ -567,6 +610,7 @@ func (ls *landlineService) runCall(c *landlineCall, sc *sip.Call, peer *rtc.Peer
 	stats := peer.Stats()
 	peer.Close()
 	hadConversation := gl.HasSpokenWithPeer()
+	voiceStats := agent.CallVoiceStats(gl)
 	gl.Close()
 	durSec := int(ended.Sub(connected).Seconds())
 	transcripts, tools := c.results()
@@ -579,6 +623,9 @@ func (ls *landlineService) runCall(c *landlineCall, sc *sip.Call, peer *rtc.Peer
 		d["transcripts"], d["tool_invocations"] = transcripts, tools
 		if c.clientRef != "" {
 			d["client_ref"] = c.clientRef
+		}
+		if voiceStats != nil { // ElevenLabs calls only
+			d["voice"] = voiceStats
 		}
 		ls.emit(c.line.AgentID, c.line.ID, c.partition(), "call.completed", d)
 		go ls.uploadRecording(c, rec) // queued after call.completed on the same partition, so the row exists
