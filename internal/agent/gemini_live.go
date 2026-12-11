@@ -44,6 +44,49 @@ type ToolDeclaration struct {
 	Parameters  json.RawMessage `json:"parameters,omitempty"`
 }
 
+// isGemini4Live reports whether model is in the Gemini 4 Live family (e.g. models/gemini-4-live). Its setup differs
+// from the 3.x Live models in two ways that matter here:
+//   - thinkingBudget isn't accepted; thinking is set with thinkingLevel (MINIMAL is the low-latency voice default).
+//   - function calls are NON_BLOCKING by default (the model keeps talking while a tool runs). Our tools (bookings,
+//     orders, availability) must finish before the agent answers, so they're declared BLOCKING, which Gemini 4 Live
+//     only allows at thinkingLevel MINIMAL.
+//
+// Other models keep the exact setup they had before.
+func isGemini4Live(model string) bool {
+	return strings.Contains(strings.ToLower(model), "gemini-4")
+}
+
+// gemini4ThinkingLevel: MINIMAL gives the fastest first audio and the fewest thinking tokens, and is the only level
+// where BLOCKING tools are allowed (LOW and above make every tool NON_BLOCKING and reject BLOCKING).
+const gemini4ThinkingLevel = "MINIMAL"
+
+// liveThinkingConfig returns generationConfig.thinkingConfig for model.
+func liveThinkingConfig(model string) map[string]any {
+	if isGemini4Live(model) {
+		return map[string]any{"thinkingLevel": gemini4ThinkingLevel}
+	}
+	return map[string]any{"thinkingBudget": 0}
+}
+
+// liveFunctionDeclarations returns the setup's functionDeclarations for model (BLOCKING on Gemini 4 Live).
+func liveFunctionDeclarations(model string, tools []ToolDeclaration) any {
+	if !isGemini4Live(model) {
+		return tools
+	}
+	out := make([]map[string]any, 0, len(tools))
+	for _, t := range tools {
+		d := map[string]any{"name": t.Name, "behavior": "BLOCKING"}
+		if t.Description != "" {
+			d["description"] = t.Description
+		}
+		if len(t.Parameters) > 0 {
+			d["parameters"] = t.Parameters
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
 type FunctionCall struct {
 	ID   string         `json:"id"`
 	Name string         `json:"name"`
@@ -51,7 +94,7 @@ type FunctionCall struct {
 }
 
 // GeminiLiveAgent connects directly to Google Gemini Multimodal Live API over WebSocket.
-// 100% pure bidirectional streaming with models/gemini-3.1-flash-live-preview.
+// 100% pure bidirectional streaming (models/gemini-3.1-flash-live-preview by default; GEMINI_LIVE_MODEL overrides).
 type GeminiLiveAgent struct {
 	apiKey          string
 	model           string
@@ -177,7 +220,7 @@ func (g *GeminiLiveAgent) reconnect() {
 
 func (g *GeminiLiveAgent) connect(isReconnect bool) error {
 	wsURL := fmt.Sprintf("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=%s", url.QueryEscape(g.apiKey))
-	g.log.Info("connecting to Gemini 3.1 Flash Live API", "model", g.model, "voice", g.voice, "reconnect", isReconnect)
+	g.log.Info("connecting to Gemini Live API", "model", g.model, "voice", g.voice, "reconnect", isReconnect)
 
 	c, resp, err := websocket.Dial(g.ctx, wsURL, &websocket.DialOptions{
 		HTTPHeader: http.Header{},
@@ -198,16 +241,14 @@ func (g *GeminiLiveAgent) connect(isReconnect bool) error {
 	}
 	g.ws = c
 	g.wsMu.Unlock()
-	g.log.Info("connected to Gemini 3.1 Flash Live WebSocket successfully")
+	g.log.Info("connected to Gemini Live WebSocket successfully", "model", g.model)
 
-	// Send Setup frame with thinking disabled for 0 latency
+	// Setup frame. Thinking is kept at the minimum for latency and cost (see liveThinkingConfig).
 	setupObj := map[string]any{
 		"model": g.model,
 		"generationConfig": map[string]any{
 			"responseModalities": []string{"AUDIO"},
-			"thinkingConfig": map[string]any{
-				"thinkingBudget": 0,
-			},
+			"thinkingConfig":     liveThinkingConfig(g.model),
 			"speechConfig": map[string]any{
 				"voiceConfig": map[string]any{
 					"prebuiltVoiceConfig": map[string]any{
@@ -238,7 +279,7 @@ func (g *GeminiLiveAgent) connect(isReconnect bool) error {
 	if len(g.tools) > 0 {
 		setupObj["tools"] = []map[string]any{
 			{
-				"functionDeclarations": g.tools,
+				"functionDeclarations": liveFunctionDeclarations(g.model, g.tools),
 			},
 		}
 	}
