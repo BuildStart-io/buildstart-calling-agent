@@ -452,6 +452,7 @@ func (c *landlineCall) buildAgent(cfg AgentConfigRow, opts landlineCallOptions, 
 				"first_message":     greeting,
 			},
 			DeferStart: c.direction != "inbound",
+			Speed:      agent.ElevenLabsVoiceSpeed(cfg.VoiceModel),
 		}, c.log)
 		ea.OnToolCall = onToolCall
 		ea.Fallback = func(midCall bool, transcript string) agent.VoiceAgent {

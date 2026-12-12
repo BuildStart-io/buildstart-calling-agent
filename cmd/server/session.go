@@ -315,6 +315,7 @@ func (s *Session) createCall(callID, peerNum, direction string, preloaded *Agent
 						"first_message":     effectiveGreeting,
 					},
 					DeferStart: direction != "inbound",
+					Speed:      agent.ElevenLabsVoiceSpeed(cfg.VoiceModel),
 				}, s.log.With("call_id", callID))
 				ea.OnToolCall = onToolCall
 				ea.SetAudioCallbacks(feed, onInterrupt, onTranscript)

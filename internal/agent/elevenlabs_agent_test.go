@@ -23,6 +23,7 @@ func TestParseElevenLabsVoiceModel(t *testing.T) {
 	}{
 		{"elevenlabs:agent_123:Orus", "agent_123", "Orus", true},
 		{"elevenlabs:agent_123", "agent_123", "", true},
+		{"elevenlabs:agent_123:Orus:1.5", "agent_123", "Orus", true},
 		{"elevenlabs::Orus", "", "", false},
 		{"Aoede", "", "", false},
 		{"", "", "", false},

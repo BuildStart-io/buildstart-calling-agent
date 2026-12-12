@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,7 +25,7 @@ import (
 // thinks (the agent's LLM) and speaks (the agent's voice, e.g. the cloned Yasiru voice). Audio is 16 kHz PCM both
 // ways, the same format the call pipeline uses, so no resampling is needed.
 //
-// Used only for agents whose voice_model is "elevenlabs:<agent id>:<fallback Gemini voice>" (local-market agents of
+// Used only for agents whose voice_model is "elevenlabs:<agent id>:<fallback Gemini voice>[:<speed>]" (local-market agents of
 // the global platform). If ElevenLabs can't be reached, or the line to it drops, the call continues on a Gemini Live
 // agent built by Fallback.
 type ElevenLabsAgent struct {
@@ -56,6 +57,8 @@ type ElevenLabsAgent struct {
 	prewarm       []float32
 	playUntil     time.Time
 	lastInterrupt int64
+	stretch       *timeStretcher // nil at normal speed
+	flushTimer    *time.Timer
 
 	statsMu        sync.Mutex
 	conversationID string
@@ -87,6 +90,8 @@ type ElevenLabsConfig struct {
 	// DeferStart connects when the call is answered instead of while it rings (outbound calls: ElevenLabs bills
 	// from the moment the conversation starts, and an unanswered outbound call could ring for a long time).
 	DeferStart bool
+	// Speed plays the voice faster without changing its pitch (1 = as generated, at most 1.5).
+	Speed float64
 	// BaseURL defaults to https://api.elevenlabs.io (tests point it at a fake server).
 	BaseURL string
 }
@@ -97,6 +102,9 @@ const (
 	elevenLabsSampleRate     = 16000
 	elevenLabsSendEvery      = 50 * time.Millisecond
 	elevenLabsGoodbyeWait    = 8 * time.Second
+	elevenLabsMaxSpeed       = 1.5
+	// elevenLabsFlushAfter: with Speed > 1 the last few ms of a reply wait for more audio; play them after this gap.
+	elevenLabsFlushAfter = 120 * time.Millisecond
 )
 
 var errNoFallback = errors.New("elevenlabs: no fallback configured")
@@ -135,6 +143,9 @@ func NewElevenLabsAgent(cfg ElevenLabsConfig, log *slog.Logger) *ElevenLabsAgent
 		audioInCh: make(chan []float32, 100),
 		dsp:       media.NewVoiceMasteringEngine(elevenLabsSampleRate),
 		inFlight:  make(map[string]context.CancelFunc),
+	}
+	if cfg.Speed > 1 {
+		e.stretch = newTimeStretcher(min(cfg.Speed, elevenLabsMaxSpeed))
 	}
 	e.enabled.Store(true)
 	return e
@@ -647,7 +658,37 @@ func (e *ElevenLabsAgent) onAudio(b64 string, eventID int64) {
 	}
 	out := e.dsp.Process(pcm)
 	if !e.enabled.Load() {
+		if e.stretch != nil {
+			e.stretch.Reset()
+		}
 		return // a person took over the call
+	}
+	if e.stretch != nil {
+		out = e.stretch.Process(out)
+		if e.flushTimer == nil {
+			e.flushTimer = time.AfterFunc(elevenLabsFlushAfter, e.flushStretch)
+		} else {
+			e.flushTimer.Reset(elevenLabsFlushAfter)
+		}
+	}
+	e.playLocked(out)
+}
+
+// flushStretch plays the end of a reply that the time stretcher was still holding.
+func (e *ElevenLabsAgent) flushStretch() {
+	e.outMu.Lock()
+	defer e.outMu.Unlock()
+	out := e.stretch.Flush()
+	if e.closed.Load() || !e.enabled.Load() || e.current() != nil {
+		return
+	}
+	e.playLocked(out)
+}
+
+// playLocked sends audio to the caller, or keeps it until the call is answered (outMu held).
+func (e *ElevenLabsAgent) playLocked(out []float32) {
+	if len(out) == 0 {
+		return
 	}
 	if !e.outputLive {
 		e.prewarm = append(e.prewarm, out...) // greeting prepared while ringing
@@ -666,6 +707,9 @@ func (e *ElevenLabsAgent) onInterruption(eventID int64) {
 	}
 	e.playUntil = time.Now()
 	e.dsp.Reset()
+	if e.stretch != nil {
+		e.stretch.Reset()
+	}
 	e.outMu.Unlock()
 	e.log.Info("elevenlabs: caller interrupted (barge-in)")
 	if e.OnInterrupt != nil {
@@ -725,18 +769,32 @@ func (e *ElevenLabsAgent) dispatchTool(id, name string, params map[string]any, e
 	}()
 }
 
-// ParseElevenLabsVoiceModel reads voice_model "elevenlabs:<agent id>:<fallback Gemini voice>".
+// ElevenLabsVoiceSpeed reads the optional speed at the end of "elevenlabs:<agent id>:<fallback Gemini voice>:<speed>".
+// Missing or invalid means 1 (unchanged).
+func ElevenLabsVoiceSpeed(voiceModel string) float64 {
+	parts := strings.Split(strings.TrimSpace(voiceModel), ":")
+	if len(parts) != 4 || parts[0] != "elevenlabs" {
+		return 1
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(parts[3]), 64)
+	if err != nil || !(v >= 1) {
+		return 1
+	}
+	return min(v, elevenLabsMaxSpeed)
+}
+
+// ParseElevenLabsVoiceModel reads voice_model "elevenlabs:<agent id>:<fallback Gemini voice>[:<speed>]".
 func ParseElevenLabsVoiceModel(voiceModel string) (agentID, fallbackVoice string, ok bool) {
 	v := strings.TrimSpace(voiceModel)
 	if !strings.HasPrefix(v, "elevenlabs:") {
 		return "", "", false
 	}
-	parts := strings.SplitN(strings.TrimPrefix(v, "elevenlabs:"), ":", 2)
+	parts := strings.Split(strings.TrimPrefix(v, "elevenlabs:"), ":")
 	agentID = strings.TrimSpace(parts[0])
 	if agentID == "" {
 		return "", "", false
 	}
-	if len(parts) == 2 {
+	if len(parts) >= 2 {
 		fallbackVoice = strings.TrimSpace(parts[1])
 	}
 	return agentID, fallbackVoice, true
