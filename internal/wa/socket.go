@@ -37,6 +37,29 @@ func (s *Socket) SendNode(ctx context.Context, node waBinary.Node) error {
 	return s.di().SendNode(ctx, node)
 }
 
+// SendNodeWithAck sends a node exactly like SendNode and reports WhatsApp's reply to it (nil = none within timeout).
+// The waiter is not cancelled on timeout: a late reply just lands in its buffer, and whatsmeow clears it on reconnect.
+func (s *Socket) SendNodeWithAck(ctx context.Context, node waBinary.Node, timeout time.Duration, onAck func(*waBinary.Node)) error {
+	id, _ := node.Attrs["id"].(string)
+	if id == "" {
+		return s.di().SendNode(ctx, node)
+	}
+	di := s.di()
+	ch := di.WaitResponse(id)
+	if err := di.SendNode(ctx, node); err != nil {
+		return err
+	}
+	go func() {
+		select {
+		case resp := <-ch:
+			onAck(resp)
+		case <-time.After(timeout):
+			onAck(nil)
+		}
+	}()
+	return nil
+}
+
 func (s *Socket) Query(ctx context.Context, node waBinary.Node) (*waBinary.Node, error) {
 	id, _ := node.Attrs["id"].(string)
 	if id == "" {

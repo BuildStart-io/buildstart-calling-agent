@@ -50,6 +50,8 @@ type CallManager struct {
 	keepaliveStop  chan struct{}
 	outPacketCount int
 
+	diag callDiag // observations only, see calldiag.go
+
 	OnStateChange func(*CallInfo)
 	OnIncoming    func(*CallInfo)
 	OnEnded       func(*CallInfo)
@@ -112,6 +114,7 @@ func (m *CallManager) StartCall(ctx context.Context, callID string, peerJid type
 		resolved = targetPN
 	}
 
+	m.diag.begin()
 	call := NewOutgoingCall(callID, resolved.String(), creator.String(), mediaType)
 	callKey := media.GenerateCallKey()
 	call.EncryptionKey = callKey
@@ -172,6 +175,7 @@ func (m *CallManager) AcceptCall(ctx context.Context, callID string) error {
 		return &CallError{"cannot accept call: missing end-to-end encryption key from offer"}
 	}
 	_ = call.ApplyTransition(Transition{Type: TransitionLocalAccepted})
+	m.diag.accepted()
 	m.emitState()
 	key := call.EncryptionKey
 	peer := wanode.MustJID(call.PeerJid)
@@ -185,12 +189,13 @@ func (m *CallManager) AcceptCall(ctx context.Context, callID string) error {
 	m.mu.Unlock()
 
 	if key != nil {
-		acceptNode, err := signaling.BuildAcceptStanza(ctx, m.sock, callID, key, targetPeer, creator, isVideo)
+		acceptNode, err := signaling.BuildAcceptStanza(ctx, acceptProbe{m.sock, m}, callID, key, targetPeer, creator, isVideo)
 		if err != nil {
 			m.log.Error("build accept failed", "err", err)
+			m.diag.setSent("accept", "send failed: build: "+err.Error())
 		} else {
 			m.log.Info("accept raw node", "xml", acceptNode.String())
-			if err := m.sock.SendNode(ctx, acceptNode); err != nil {
+			if err := m.sendTracked(ctx, "accept", callID, acceptNode); err != nil {
 				m.log.Error("accept send error", "err", err)
 			}
 		}
@@ -208,8 +213,8 @@ func (m *CallManager) AcceptCall(ctx context.Context, callID string) error {
 				Content: []waBinary.Node{{Tag: "net", Attrs: waBinary.Attrs{"medium": "2", "protocol": "0"}}},
 			}},
 		}
-		_ = m.sock.SendNode(ctx, transport)
-		_ = m.sock.SendNode(ctx, signaling.BuildMuteV2Stanza(cleanPeer, callID, creator, 0))
+		_ = m.sendTracked(ctx, "transport", callID, transport)
+		_ = m.sendTracked(ctx, "mute", callID, signaling.BuildMuteV2Stanza(cleanPeer, callID, creator, 0))
 
 		if relayData != nil && len(relayData.Endpoints) > 0 {
 			var entries []signaling.RelayLatencyEntry
@@ -224,7 +229,7 @@ func (m *CallManager) AcceptCall(ctx context.Context, callID string) error {
 					AddressBytes: ep.AddressBytes,
 				})
 			}
-			_ = m.sock.SendNode(ctx, signaling.BuildRelayLatencyStanza(cleanPeer, callID, creator, entries, nil))
+			_ = m.sendTracked(ctx, "relaylatency", callID, signaling.BuildRelayLatencyStanza(cleanPeer, callID, creator, entries, nil))
 		}
 	}
 

@@ -465,6 +465,9 @@ func (s *Session) wireCall(cm *call.CallManager, callID string) {
 			}
 		}
 
+		diag := cm.Diagnostics(c)
+		diagJSON, _ := json.Marshal(diag)
+
 		durSec := 0
 		if c.StateData.ConnectedAt != nil {
 			durSec = int(time.Since(*c.StateData.ConnectedAt).Seconds())
@@ -482,6 +485,11 @@ func (s *Session) wireCall(cm *call.CallManager, callID string) {
 		resolvedPeer := s.resolvePhoneJID(context.Background(), leadPeer)
 
 		isTrulyAnswered := c.StateData.ConnectedAt != nil && (peerAudioReceived || hadConversation)
+		if !isTrulyAnswered && c.Direction == core.CallDirectionIncoming {
+			s.log.Warn("incoming call counted as missed", "call_id", c.CallID, "verdict", diag.Verdict, "duration_s", durSec, "diagnostics", string(diagJSON))
+		} else {
+			s.log.Info("call diagnostics", "call_id", c.CallID, "direction", string(c.Direction), "answered", isTrulyAnswered, "verdict", diag.Verdict, "duration_s", durSec, "diagnostics", string(diagJSON))
+		}
 		if isTrulyAnswered {
 			s.mgr.broker.setCallOutcome(c.CallID, "Completed (AI Voice Handled)", "Call answered and completed with AI assistant.")
 			if existingRec != nil {
@@ -544,6 +552,7 @@ func (s *Session) wireCall(cm *call.CallManager, callID string) {
 					"caller_number":           peerNum,
 					"reason":                  "caller_unanswered",
 					"auto_callback_scheduled": willCallback,
+					"diagnostics":             diag,
 				})
 			}
 		} else {
@@ -674,12 +683,25 @@ func (s *Session) callForEvent(from types.JID, data *waBinary.Node) (*activeCall
 	return s.reg.get(callID)
 }
 
+func (s *Session) noteCallStanza(tag string, from types.JID, data *waBinary.Node) {
+	if data == nil {
+		return
+	}
+	callID, _ := data.Attrs["call-id"].(string)
+	s.log.Info("call stanza from peer", "stanza", tag, "from", from.String(), "call_id", callID, "content", wanode.Describe(data))
+	if ac, ok := s.reg.get(callID); ok && ac.cm != nil {
+		ac.cm.NotePeerStanza(tag)
+	}
+}
+
 func (s *Session) onIncomingOffer(ctx context.Context, evt *events.CallOffer) {
 	node := wrapCall(evt.From, evt.Data)
 	callID := callIDFromNode(node)
 	if callID == "" {
 		return
 	}
+
+	s.log.Info("incoming call offer", "call_id", callID, "from", evt.From.String(), "caller_platform", evt.RemotePlatform, "caller_version", evt.RemoteVersion, "sent_at", evt.Timestamp.UTC().Format(time.RFC3339))
 
 	info := signaling.ExtractNodeInfo(node)
 	var callerPN string
@@ -787,6 +809,13 @@ func (s *Session) onIncomingOffer(ctx context.Context, evt *events.CallOffer) {
 				s.log.Error("failed to auto-answer incoming call", "call_id", callID, "err", err)
 				s.mgr.broker.recordCallEvent(callID, "accept_error", "Failed to answer call: "+err.Error(), "")
 				_ = cm.RejectCall(context.Background(), callID, core.EndCallReasonDeclined)
+				return
+			}
+			// Early warning while the caller is still on the line.
+			time.Sleep(3 * time.Second)
+			if ac, ok := s.reg.get(callID); ok && !ac.peerAudioReceived && cm.CurrentCall() != nil {
+				diag, _ := json.Marshal(cm.Diagnostics(nil))
+				s.log.Warn("no caller audio 3s after answering", "call_id", callID, "diagnostics", string(diag))
 			}
 		}()
 	}
@@ -874,6 +903,20 @@ func (s *Session) handleEvent(rawEvt any) {
 	case *events.CallTransport:
 		if ac, ok := s.callForEvent(evt.From, evt.Data); ok {
 			ac.cm.HandleCallTransport(ctx, wrapCall(evt.From, evt.Data), evt.From)
+		}
+	// Only logged: these tell whether the caller's phone reacted to our answer.
+	case *events.CallPreAccept:
+		s.noteCallStanza("preaccept", evt.From, evt.Data)
+	case *events.CallRelayLatency:
+		s.noteCallStanza("relaylatency", evt.From, evt.Data)
+	case *events.UnknownCallEvent:
+		if evt.Node != nil {
+			from, _ := evt.Node.Attrs["from"].(types.JID)
+			if kids := evt.Node.GetChildren(); len(kids) == 1 {
+				s.noteCallStanza(kids[0].Tag, from, &kids[0])
+			} else {
+				s.log.Info("call event without a single child", "from", from.String(), "children", len(kids))
+			}
 		}
 	case *events.CallTerminate:
 		if ac, ok := s.callForEvent(evt.From, evt.Data); ok {

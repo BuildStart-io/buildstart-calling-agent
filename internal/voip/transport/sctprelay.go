@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"sort"
 	"sync"
 	"time"
 	"wacalls/internal/voip/core"
@@ -50,7 +51,25 @@ type relayConnection struct {
 	stopCh     chan struct{}
 }
 
+// RelayStat is what happened with one media server during a call (for diagnostics; survives the connection closing).
+type RelayStat struct {
+	Name         string `json:"name"`
+	ID           string `json:"id"`
+	ICE          string `json:"ice"`           // last state before the call ended
+	Opened       bool   `json:"opened"`        // we could exchange data with it
+	OpenMs       int64  `json:"open_ms"`       // time until it opened
+	AllocOK      int    `json:"alloc_ok"`      // it accepted our registration
+	AllocErr     int    `json:"alloc_err"`     // it refused our registration
+	BindingOK    int    `json:"binding_ok"`    //
+	PeerBindings int    `json:"peer_bindings"` // connection checks from the caller: the caller reached this server
+	Media        int    `json:"media"`         // RTP/RTCP packets received through it
+	startedAt    time.Time
+}
+
 type SctpRelayManager struct {
+	statsMu sync.Mutex
+	stats   map[string]*RelayStat
+
 	mu          sync.Mutex
 	connections map[string]*relayConnection
 	primaryID   string
@@ -72,8 +91,51 @@ func NewSctpRelayManager(log *slog.Logger) *SctpRelayManager {
 	}
 	return &SctpRelayManager{
 		connections: map[string]*relayConnection{},
+		stats:       map[string]*RelayStat{},
 		log:         log,
 	}
+}
+
+func (m *SctpRelayManager) note(id string, fn func(*RelayStat)) {
+	m.statsMu.Lock()
+	if s := m.stats[id]; s != nil {
+		fn(s)
+	}
+	m.statsMu.Unlock()
+}
+
+func (m *SctpRelayManager) notePacket(id string, data []byte) {
+	if len(data) < 12 {
+		return
+	}
+	m.note(id, func(s *RelayStat) {
+		if !IsStunPacket(data) {
+			s.Media++
+			return
+		}
+		switch binary.BigEndian.Uint16(data) {
+		case 0x0103:
+			s.AllocOK++
+		case 0x0113:
+			s.AllocErr++
+		case 0x0101:
+			s.BindingOK++
+		case 0x0001:
+			s.PeerBindings++
+		}
+	})
+}
+
+// Stats returns a copy of every relay's counters, in name order.
+func (m *SctpRelayManager) Stats() []RelayStat {
+	m.statsMu.Lock()
+	defer m.statsMu.Unlock()
+	out := make([]RelayStat, 0, len(m.stats))
+	for _, s := range m.stats {
+		out = append(out, *s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
 }
 
 func (m *SctpRelayManager) SetSsrc(ssrc uint32) { m.audioSsrc = ssrc }
@@ -139,6 +201,10 @@ func (m *SctpRelayManager) connectToRelay(info RelayConfig) {
 	id := connID(info.IP, info.Port, info.AuthTokenID)
 	m.log.Info("relay connecting", "id", id, "name", info.Name, "tokenLen", len(info.Token), "authTokLen", len(info.AuthToken), "keyLen", len(info.Key))
 
+	m.statsMu.Lock()
+	m.stats[id] = &RelayStat{Name: info.Name, ID: id, ICE: "new", OpenMs: -1, startedAt: time.Now()}
+	m.statsMu.Unlock()
+
 	conn := &relayConnection{
 		state:  relayStateConnecting,
 		id:     id,
@@ -159,6 +225,9 @@ func (m *SctpRelayManager) connectToRelay(info RelayConfig) {
 
 	pc.OnICEConnectionStateChange(func(s webrtc.ICEConnectionState) {
 		m.log.Info("relay ice state", "id", id, "state", s.String())
+		if s != webrtc.ICEConnectionStateClosed {
+			m.note(id, func(r *RelayStat) { r.ICE = s.String() })
+		}
 		if s == webrtc.ICEConnectionStateFailed || s == webrtc.ICEConnectionStateDisconnected {
 			m.failConnection(conn)
 		}
@@ -175,6 +244,7 @@ func (m *SctpRelayManager) connectToRelay(info RelayConfig) {
 
 	channel.OnOpen(func() {
 		m.log.Info("relay datachannel open", "id", id)
+		m.note(id, func(r *RelayStat) { r.Opened, r.OpenMs = true, time.Since(r.startedAt).Milliseconds() })
 		conn.state = relayStateOpen
 		m.sendStunRegistration(conn)
 		m.startKeepalive(conn)
@@ -185,6 +255,7 @@ func (m *SctpRelayManager) connectToRelay(info RelayConfig) {
 	channel.OnClose(func() { m.closeConnection(id) })
 	channel.OnMessage(func(msg webrtc.DataChannelMessage) {
 		m.log.Info("relay datachannel message received", "id", id, "len", len(msg.Data), "type", ClassifyPacket(msg.Data))
+		m.notePacket(id, msg.Data)
 		if len(msg.Data) >= 20 && IsStunPacket(msg.Data) {
 			msgType := int(binary.BigEndian.Uint16(msg.Data[0:]))
 			if msgType == 0x0801 { // wa-ping

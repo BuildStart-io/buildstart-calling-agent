@@ -198,11 +198,13 @@ func (m *CallManager) onRelayData(data []byte) {
 
 	// Ignore multiplexed RTCP control packets (RFC 3550 packet types 200..208: SR, RR, SDES, BYE, etc.)
 	if data[1] >= 200 && data[1] <= 208 {
+		m.diag.count(&m.diag.rtcp)
 		return
 	}
 
 	pt := data[1] & 0x7f
 	if !core.IsAudioPayloadType(pt) {
+		m.diag.count(&m.diag.otherRTP)
 		m.log.Debug("ignoring non-audio RTP packet", "pt", pt)
 		return
 	}
@@ -210,12 +212,16 @@ func (m *CallManager) onRelayData(data []byte) {
 	m.mu.Lock()
 	if m.srtpSession == nil || m.codec == nil {
 		m.mu.Unlock()
+		m.diag.count(&m.diag.notReady)
 		return
 	}
 	ssrc := uint32(data[8])<<24 | uint32(data[9])<<16 | uint32(data[10])<<8 | uint32(data[11])
 	if ssrc == m.selfSsrc {
 		m.mu.Unlock()
 		return
+	}
+	if m.diag.audioPacket(ssrc) {
+		m.log.Info("first caller audio packet received", "ssrc", ssrc, "expected_ssrc", firstSsrc(m.peerSsrcs), "pt", pt)
 	}
 	if !m.actualPeerSet {
 		m.actualPeerSet = true
@@ -232,6 +238,9 @@ func (m *CallManager) onRelayData(data []byte) {
 
 	pkt, err := srtp.Unprotect(data)
 	if err != nil {
+		if m.diag.decryptFailed(err) {
+			m.log.Warn("caller audio could not be decrypted (further errors are only counted)", "err", err, "ssrc", ssrc, "len", len(data))
+		}
 		m.log.Debug("srtp unprotect error", "err", err, "ssrc", ssrc, "len", len(data))
 		return
 	}
@@ -240,11 +249,15 @@ func (m *CallManager) onRelayData(data []byte) {
 	}
 	pcm, err := codec.Decode(pkt.Payload)
 	if err != nil {
+		if m.diag.decodeFailed() {
+			m.log.Warn("caller audio could not be decoded (further errors are only counted)", "err", err, "len", len(pkt.Payload))
+		}
 		m.log.Debug("opus decode error", "err", err)
 		return
 	}
 	pcm = media.NormalizeFrame(pcm, codec.FrameSize())
 	if len(pcm) > 0 {
+		m.diag.count(&m.diag.decoded)
 		m.mu.Lock()
 		if call := m.currentCall; call != nil && !call.IsEnded() && call.Direction == core.CallDirectionOutgoing {
 			stateChanged := false

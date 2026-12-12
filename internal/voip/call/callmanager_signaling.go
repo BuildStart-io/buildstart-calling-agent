@@ -62,6 +62,7 @@ func (m *CallManager) HandleCallOffer(ctx context.Context, node *waBinary.Node, 
 		m.cleanupMedia()
 		m.mu.Lock()
 	}
+	m.diag.begin()
 	call := NewIncomingCall(callID, peerJid.String(), creator, "", mediaType)
 	if callKey != nil {
 		call.EncryptionKey = callKey
@@ -119,9 +120,12 @@ func (m *CallManager) HandleCallOffer(ctx context.Context, node *waBinary.Node, 
 		ackNode, err := m.sock.Query(ctx, preacceptNode)
 		if err != nil {
 			m.log.Warn("preaccept query error", "err", err, "call_id", callID)
+			m.setSentFor(callID, "preaccept", "send failed: "+err.Error())
 			return
 		}
+		m.setSentFor(callID, "preaccept", ackResult(ackNode))
 		if ackNode == nil {
+			m.log.Warn("preaccept got no reply from WhatsApp", "call_id", callID)
 			return
 		}
 		m.log.Info("preaccept ack received", "call_id", callID, "xml", ackNode.String())
@@ -270,6 +274,7 @@ func (m *CallManager) HandleCallTransport(ctx context.Context, node *waBinary.No
 	if info == nil {
 		return
 	}
+	m.NotePeerStanza("transport")
 	relays := signaling.ExtractRelayEndpoints(info.InnerNode)
 	m.log.Info("call transport received", "call_id", call.CallID,
 		"relays", len(relays), "already_connected", m.relay.HasConnection())
