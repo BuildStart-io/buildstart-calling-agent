@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -31,7 +32,13 @@ type llmConfig struct {
 	tools                        []map[string]any
 	base                         string
 	http                         *http.Client
+	stay                         bool // the caller's last line looks misheard: don't let it end the call (see looksMisheard)
 }
+
+// errNoGoodbye: the model wanted to end the call although the caller only gave a short, unclear answer.
+var errNoGoodbye = errors.New("end_call after an unclear answer")
+
+const stayCue = "The caller has not said goodbye and is still on the line; their last line was probably misheard. Don't end the call. Ask your last question again in other words, in one short sentence."
 
 type llmCall struct{ ID, Name, Args string }
 
@@ -155,7 +162,8 @@ func think(ctx context.Context, c llmConfig, messages []map[string]any, mayBeEmp
 			}
 			return winner == n
 		}
-		go func() { answers <- answer{n, thinkOnce(tctx, c, models[n], messages, claim, onText)} }()
+		c, model, messages := c, models[n], messages // they can change before a later try
+		go func() { answers <- answer{n, thinkOnce(tctx, c, model, messages, claim, onText)} }()
 	}
 	start()
 	late := time.NewTimer(llmAskAgainAfter)
@@ -190,6 +198,11 @@ func think(ctx context.Context, c llmConfig, messages []map[string]any, mayBeEmp
 					return a.r
 				}
 				a.r.err = errors.New("empty answer")
+			}
+			if errors.Is(a.r.err, errNoGoodbye) && c.stay { // ask once more, with a hint; that answer counts
+				c.stay = false
+				messages = append(slices.Clone(messages), map[string]any{"role": "system", "content": stayCue})
+				models = slices.Insert(models, len(cancels), c.model)
 			}
 			if len(cancels) < len(models) {
 				start()
@@ -282,6 +295,10 @@ func thinkOnce(parent context.Context, c llmConfig, model string, messages []map
 				for _, ch := range e.Choices {
 					if len(ch.Delta.ToolCalls) > 0 || ch.Delta.Content != "" {
 						first.Stop()
+						if t := ch.Delta.ToolCalls; c.stay && text.Len() == 0 && len(r.calls) == 0 && ch.Delta.Content == "" && t[0].Function.Name == "end_call" {
+							r.err = errNoGoodbye // before the caller hears a word of it
+							return
+						}
 						if !claim() {
 							r.err = errors.New("another answer was faster")
 							return
@@ -338,6 +355,9 @@ func thinkOnce(parent context.Context, c llmConfig, model string, messages []map
 		}
 	}
 	r.text = text.String()
+	if c.stay { // something else was said first: keep that, but stay on the line
+		r.calls = slices.DeleteFunc(r.calls, func(call llmCall) bool { return call.Name == "end_call" })
+	}
 	if r.err != nil { // a tool call that was cut off must not run
 		r.calls = nil
 	}

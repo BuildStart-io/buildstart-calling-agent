@@ -936,6 +936,7 @@ func TestCascadeToolWithWords(t *testing.T) {
 		}
 		return fakeAnswer{tools: []llmCall{{"c2", "end_call", `{"x": 1, "say": "සුබ දවසක්!"}`}}} // not the first field
 	}
+	f.live = func(int, int) (string, bool) { return "හරි, ස්තූතියි", false }
 	c := newTestCall(t, f, nil)
 	c.answer()
 	c.talk(400)
@@ -1026,5 +1027,52 @@ func TestCascadeOpeningLineIsNoGoodbye(t *testing.T) {
 	case fc := <-c.tools:
 		t.Fatalf("unexpected %s", fc.Name)
 	default:
+	}
+}
+
+// A short, unclear answer to her question must not end the call: the model is asked again, and nothing of its goodbye is heard.
+func TestCascadeMisheardAnswerKeepsTheCall(t *testing.T) {
+	f := newFakeChain(t)
+	f.live = func(turn, _ int) (string, bool) {
+		return []string{"මොබයිල් ෂොප් එකක්", "දැන්ම එනවා.", "හරි ස්තූතියි, තියන්නම්."}[min(turn, 2)], false
+	}
+	f.brain = func(n int, _ map[string]any) fakeAnswer {
+		switch n {
+		case 0:
+			return fakeAnswer{words: []string{"Messages විතරද, ", "calls එනවද?"}}
+		case 1:
+			return fakeAnswer{tools: []llmCall{{"c1", "end_call", `{"say":"පස්සේ කතා කරමු. සුබ දවසක්!"}`}}}
+		case 2:
+			return fakeAnswer{words: []string{"සොරි, ", "calls එනවද?"}}
+		}
+		return fakeAnswer{tools: []llmCall{{"c2", "end_call", `{"say":"ස්තූතියි!"}`}}}
+	}
+	c := newTestCall(t, f, nil)
+	c.answer()
+	c.talk(400)
+	c.quiet(2500)
+	c.talk(400)
+	c.quiet(2500)
+	select {
+	case fc := <-c.tools:
+		t.Fatalf("unexpected %s", fc.Name)
+	default:
+	}
+	if said := f.said(); !strings.Contains(said, "සොරි") || strings.Contains(said, "සුබ දවසක්") {
+		t.Fatalf("said %q", said)
+	}
+	if ms := f.request(2); ms[len(ms)-1]["content"] != stayCue {
+		t.Fatalf("hint missing: %v", ms[len(ms)-1])
+	}
+	c.talk(400)
+	c.quiet(700)
+	if fc := c.tool(); fc.Name != "end_call" {
+		t.Fatal(fc.Name)
+	}
+	if r, _, _ := f.count(); r != 4 {
+		t.Fatalf("requests = %d", r)
+	}
+	if ms := f.request(3); strings.Contains(fmt.Sprint(ms), stayCue) {
+		t.Fatal("the hint must not stay in the history")
 	}
 }

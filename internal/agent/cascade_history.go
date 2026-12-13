@@ -125,10 +125,59 @@ var recordOnlyTools = map[string]bool{"capture_lead": true, "record_campaign_out
 var lookupTools = map[string]bool{"search_knowledge": true, "check_availability": true, "find_my_bookings": true, "quote_order": true}
 
 // Closing words at the very end of a line. "வணக்கம்" and "සුබ උදෑසනක්" also greet, so a question never counts as a goodbye.
-var goodbyeEnd = regexp.MustCompile(`(?i)(සුබ (දවසක්|දවසක් වේවා|හවසක්|සන්ධ්‍යාවක්|රාත්‍රියක්)|ආයුබෝවන්|இனிய நாள்|நல்ல நாளாக (இருக்கட்டும்|அமையட்டும்)|வணக்கம்|\b(good ?bye|bye|bye bye|have a (good|nice|great|lovely) (day|evening|night|one)))[\s.!,…]*$`)
+var goodbyeEnd = regexp.MustCompile(`(?i)(සුබ (දවසක්|දවසක් වේවා|හවසක්|සන්ධ්යාවක්|සැන්දෑවක්|රාත්රියක්)|ආයුබෝවන්|இனிய நாள்|நல்ல நாளாக (இருக்கட்டும்|அமையட்டும்)|வணக்கம்|\b(good ?bye|bye|bye bye|have a (good|nice|great|lovely) (day|evening|night|one)))[\s.!,…]*$`)
 
 func saidGoodbye(text string) bool {
-	return !strings.Contains(text, "?") && goodbyeEnd.MatchString(strings.TrimSpace(text))
+	return !strings.Contains(text, "?") && goodbyeEnd.MatchString(strings.TrimSpace(noJoiners(text)))
+}
+
+// noJoiners removes the invisible joiners that Sinhala words are written with or without.
+func noJoiners(s string) string {
+	return strings.NewReplacer("\u200d", "", "\u200c", "").Replace(s)
+}
+
+// Words with which a caller may really be finishing: goodbye, thanks, no, later, busy, enough.
+var closingWords = regexp.MustCompile(`(?i)ස්තූති|ස්තුති|තෑන්ක්|බායි|බයි|තියන|තියල|කට් |පස්සෙ|පස්සේ|පසුව|බිසි|වැඩ|එපා|නෑ|නැහැ|නැත|නෙ?වෙයි|එච්චර|ඇති|සුබ|ආයුබෝ|හෙට|නවත්ත|නවතින|நன்றி|தேங்க்|வேண்டாம்|வேணாம்|இல்ல|அப்புறம்|பிறகு|போதும்|பை|பிஸி|நாளை|வைக்க|\b(thank|thanks|bye|goodbye|no|not|nope|don'?t|stop|later|busy|enough|nothing|tomorrow|that'?s (all|it))\b`)
+
+// After "anything else?" every short answer may be the last one.
+var anythingElse = regexp.MustCompile(`(?i)වෙන (මොන|මුකුත්|දේ|ප්ර)|වෙනත්|තව|வேற|வேறு|\b(else|more|other)\b`)
+
+// looksMisheard: the agent asked a question, and all that was heard is a few words without any sign of a goodbye. The model
+// sometimes takes such a line as the end of the call and hangs up on an interested caller. Once something was arranged in
+// this call (a callback, an order, a handoff…), a short "yes" may well be the end.
+func looksMisheard(messages []map[string]any) bool {
+	i := len(messages) - 1
+	var heard []string
+	for ; i >= 0 && messages[i]["role"] == "user"; i-- {
+		s, _ := messages[i]["content"].(string)
+		heard = append(heard, s)
+	}
+	said := strings.Join(heard, " ")
+	if len(heard) == 0 || i < 0 || messages[i]["role"] == "system" || strings.HasPrefix(said, "[") || len(strings.Fields(said)) > 5 || closingWords.MatchString(noJoiners(said)) {
+		return false
+	}
+	asked := ""
+	for k := i; k >= 0; k-- {
+		calls, _ := messages[k]["tool_calls"].([]map[string]any)
+		for _, c := range calls {
+			f, _ := c["function"].(map[string]any)
+			name, _ := f["name"].(string)
+			if name != "capture_lead" && !lookupTools[name] {
+				return false
+			}
+			if args, _ := f["arguments"].(string); asked == "" && k >= i-len(calls) {
+				asked, _ = toolArgs(args)[sayField].(string)
+			}
+		}
+		if s, _ := messages[k]["content"].(string); asked == "" && messages[k]["role"] == "assistant" {
+			asked = s
+		}
+		if messages[k]["role"] == "user" && asked == "" {
+			return false
+		}
+	}
+	asked = strings.TrimSpace(noJoiners(asked))
+	return strings.HasSuffix(asked, "?") && !anythingElse.MatchString(asked[strings.LastIndexAny(strings.TrimRight(asked, "?"), ".!?")+1:])
 }
 
 type fixedLines struct{ wait, look, bye string }

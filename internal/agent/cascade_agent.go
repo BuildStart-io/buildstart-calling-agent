@@ -816,8 +816,10 @@ func (a *CascadeAgent) think(r *cascadeReply, messages []map[string]any) {
 	r.rounds = append(r.rounds, llmRound{})
 	started := time.Now()
 	mayBeEmpty := r.canBeNone || r.ownWords
+	llm := a.llm
+	llm.stay = looksMisheard(messages)
 	go func() {
-		res := think(r.ctx, a.llm, messages, mayBeEmpty, func(s string) {
+		res := think(r.ctx, llm, messages, mayBeEmpty, func(s string) {
 			a.post(func() {
 				if r.ctx.Err() != nil || r.done {
 					return

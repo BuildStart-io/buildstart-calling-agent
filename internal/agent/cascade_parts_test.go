@@ -171,11 +171,52 @@ func TestToolsAskForWordsFirst(t *testing.T) {
 
 func TestSaidGoodbye(t *testing.T) {
 	for text, want := range map[string]bool{
-		"හරි, කතා කළාට ස්තූතියි. සුබ දවසක්.": true, "ස්තූතියි කසුන්, සුබ හවසක්! ": true, "Thanks, have a nice day!": true, "நன்றி, வணக்கம்.": true,
+		"හරි, කතා කළාට ස්තූතියි. සුබ දවසක්.": true, "ස්තූතියි කසුන්, සුබ හවසක්! ": true, "Thanks, have a nice day!": true, "හරි. සුබ සන්ධ්\u200dයාවක්!": true, "හරි. සුබ සැන්දෑවක්.": true, "நன்றி, வணக்கம்.": true,
 		"ආයුබෝවන්, මොකක්ද ඕනේ?": false, "வணக்கம், தமிழில் பேசுகிறேன்.": false, "සුබ දවසක්! තව මොනවාහරි ඕනෙද?": false, "Goodbye messages are included.": false, "": false,
 	} {
 		if saidGoodbye(text) != want {
 			t.Errorf("%q: %v", text, !want)
 		}
+	}
+}
+
+func TestLooksMisheard(t *testing.T) {
+	msg := func(role, text string) map[string]any { return map[string]any{"role": role, "content": text} }
+	tool := func(name, say string) []map[string]any {
+		return []map[string]any{
+			{"role": "assistant", "content": "", "tool_calls": []map[string]any{{"id": "1", "type": "function", "function": map[string]any{"name": name, "arguments": `{"say":"` + say + `"}`}}}},
+			{"role": "tool", "tool_call_id": "1", "content": "{}"},
+		}
+	}
+	start := []map[string]any{msg("system", "prompt"), msg("user", "[LIVE CALL CONTEXT]"), msg("assistant", "හෙලෝ!"), msg("user", "ඔව්")}
+	q := msg("assistant", "හරි. Messages විතරද, calls එනවද?")
+	for _, c := range []struct {
+		name string
+		add  []map[string]any
+		want bool
+	}{
+		{"odd answer", []map[string]any{q, msg("user", "දැන්ම එනවා.")}, true},
+		{"short yes", []map[string]any{q, msg("user", "හරි හරි")}, true},
+		{"thanks", []map[string]any{q, msg("user", "හරි ස්තූතියි")}, false},
+		{"hanging up", []map[string]any{q, msg("user", "මම තියන්නම්")}, false},
+		{"not interested", []map[string]any{q, msg("user", "එපා")}, false},
+		{"tamil thanks", []map[string]any{q, msg("user", "சரி நன்றி")}, false},
+		{"english no", []map[string]any{q, msg("user", "no")}, false},
+		{"long answer", []map[string]any{q, msg("user", "a b c d e f")}, false},
+		{"no question", []map[string]any{msg("assistant", "හරි, හෙට කතා කරමු."), msg("user", "හරි")}, false},
+		{"anything else", []map[string]any{msg("assistant", "හරි. තව මොනවාහරි දැනගන්න ඕනෙද?"), msg("user", "හරි")}, false},
+		{"question inside a tool", append(tool("capture_lead", "කීයක් එනවද?"), msg("user", "එනවා")), true},
+		{"callback arranged", append(tool("schedule_callback", "හරි."), q, msg("user", "හරි")), false},
+		{"interrupted", []map[string]any{msg("assistant", "Messages විතරද …"), msg("user", "හරි")}, false},
+		{"note after the question", []map[string]any{q, msg("system", "cue"), msg("user", "හරි")}, false},
+		{"silence", []map[string]any{q, msg("system", "cue")}, false},
+		{"nothing said yet", nil, false},
+	} {
+		if got := looksMisheard(append(append([]map[string]any(nil), start...), c.add...)); got != c.want {
+			t.Errorf("%s: %v", c.name, got)
+		}
+	}
+	if looksMisheard(nil) || looksMisheard(start[:2]) || looksMisheard([]map[string]any{msg("user", "x")}) {
+		t.Error("empty history")
 	}
 }
