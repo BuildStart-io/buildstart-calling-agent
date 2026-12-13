@@ -107,6 +107,10 @@ func toolArgs(raw string) map[string]any {
 	if strings.TrimSpace(raw) != "" {
 		_ = json.Unmarshal([]byte(raw), &args)
 	}
+	if v, ok := args["say"]; ok && args[sayField] == nil { // the instructions may still call it that
+		args[sayField] = v
+		delete(args, "say")
+	}
 	return args
 }
 
@@ -128,14 +132,14 @@ func noJoiners(s string) string {
 	return strings.NewReplacer("\u200d", "", "\u200c", "").Replace(s)
 }
 
-// Words with which a caller may really be finishing: goodbye, thanks, no, later, busy, enough.
-var closingWords = regexp.MustCompile(`(?i)ස්තූති|ස්තුති|තෑන්ක්|බායි|බයි|තියන|තියල|කට් |පස්සෙ|පස්සේ|පසුව|බිසි|වැඩ|එපා|නෑ|නැහැ|නැත|නෙ?වෙයි|එච්චර|ඇති|සුබ|ආයුබෝ|හෙට|නවත්ත|නවතින|நன்றி|தேங்க்|வேண்டாம்|வேணாம்|இல்ல|அப்புறம்|பிறகு|போதும்|பை|பிஸி|நாளை|வைக்க|\b(thank|thanks|bye|goodbye|no|not|nope|don'?t|stop|later|busy|enough|nothing|tomorrow|that'?s (all|it))\b`)
+// Words with which a caller may really be finishing: goodbye, thanks, no, later, busy, enough, "I'll look and tell you".
+var closingWords = regexp.MustCompile(`(?i)ස්තූති|ස්තුති|තෑන්ක්|බායි|බයි|තියන|තියල|කට් |පස්සෙ|පස්සේ|පසුව|බිසි|වැඩ|එපා|නෑ|නැහැ|නැත|නෙ?වෙයි|එච්චර|ඇති|සුබ|ආයුබෝ|හෙට|නවත්ත|නවතින|න්නම්|න්නං|நன்றி|தேங்க்|வேண்டாம்|வேணாம்|இல்ல|அப்புறம்|பிறகு|போதும்|பை|பிஸி|நாளை|வைக்க|சொல்றேன்|சொல்லுறேன்|பார்க்கிறேன்|பாக்குறேன்|கூப்பிடுறேன்|\b(thank|thanks|bye|goodbye|no|not|nope|don'?t|stop|later|busy|enough|nothing|tomorrow|that'?s (all|it)|i'?ll|i will|let me|call you|get back)\b`)
 
 // After "anything else?" every short answer may be the last one.
 var anythingElse = regexp.MustCompile(`(?i)වෙන (මොන|මුකුත්|දේ|ප්ර)|වෙනත්|තව|வேற|வேறு|\b(else|more|other)\b`)
 
-// looksMisheard: the agent asked a question, and all that was heard is a few words without any sign of a goodbye. The model
-// sometimes takes such a line as the end of the call and hangs up on an interested caller. Once something was arranged in
+// looksMisheard: the agent asked a question (or was cut off by half a sentence), and what was heard has no sign of a goodbye.
+// The model sometimes takes such a line as the end of the call and hangs up on an interested caller. Once something was arranged in
 // this call (a callback, an order, a handoff…), a short "yes" may well be the end.
 func looksMisheard(messages []map[string]any) bool {
 	i := len(messages) - 1
@@ -145,7 +149,7 @@ func looksMisheard(messages []map[string]any) bool {
 		heard = append(heard, s)
 	}
 	said := strings.Join(heard, " ")
-	if len(heard) == 0 || i < 0 || messages[i]["role"] == "system" || strings.HasPrefix(said, "[") || len(strings.Fields(said)) > 5 || closingWords.MatchString(noJoiners(said)) {
+	if len(heard) == 0 || i < 0 || messages[i]["role"] == "system" || strings.HasPrefix(said, "[") || closingWords.MatchString(noJoiners(said)) {
 		return false
 	}
 	asked := ""
@@ -169,6 +173,9 @@ func looksMisheard(messages []map[string]any) bool {
 		}
 	}
 	asked = strings.TrimSpace(noJoiners(asked))
+	if strings.HasSuffix(asked, "…") {
+		return unfinished(said) && !strings.Contains(said, "එහෙන") // "හරි එහෙනම්" is how people finish
+	}
 	return strings.HasSuffix(asked, "?") && !anythingElse.MatchString(asked[strings.LastIndexAny(strings.TrimRight(asked, "?"), ".!?")+1:])
 }
 

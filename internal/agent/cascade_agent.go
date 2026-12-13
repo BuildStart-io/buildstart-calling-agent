@@ -71,6 +71,7 @@ type CascadeAgent struct {
 	sttFails  int
 	dsp       *media.VoiceMasteringEngine
 	stretch   *timeStretcher
+	pauses    pauseTamer
 	lastFeed  time.Time
 
 	mu        sync.Mutex
@@ -544,8 +545,8 @@ func (a *CascadeAgent) onTick(now time.Time) {
 			a.frame(silence, now)
 		}
 	}
-	if a.stretch != nil && !a.lastFeed.IsZero() && now.Sub(a.lastFeed) > cascadeFlushAfter {
-		a.flushStretch()
+	if !a.lastFeed.IsZero() && now.Sub(a.lastFeed) > cascadeFlushAfter {
+		a.feedRest()
 	}
 	a.refillSpares(now)
 	a.checkSilence(now)
@@ -953,6 +954,7 @@ func (a *CascadeAgent) onThought(r *cascadeReply, res llmResult) {
 // activate lets a reply be heard and use its tools.
 func (a *CascadeAgent) activate(r *cascadeReply) {
 	r.active, r.hold = true, false
+	a.pauses.newLine()
 	a.beginLine(r)
 	a.release(r)
 }
@@ -1027,9 +1029,7 @@ func (a *CascadeAgent) interrupt() {
 	a.playUntil, a.tail, a.levels = now, nil, nil
 	a.stats.interrupted++
 	a.mu.Unlock()
-	if a.stretch != nil {
-		rest = append(rest, a.stretch.Flush()...)
-	}
+	rest = append(rest, a.stillInside()...)
 	a.lastFeed = time.Time{}
 	a.dsp.Reset()
 	if r != nil {
@@ -1402,20 +1402,29 @@ func (a *CascadeAgent) onVoice(r *cascadeReply, pcm []float32) {
 	a.play(r, pcm)
 }
 
-// play masters and speeds up a piece of the voice and sends it to the caller.
+// play shortens the pauses, masters and speeds up a piece of the voice and sends it to the caller.
 func (a *CascadeAgent) play(r *cascadeReply, pcm []float32) {
-	out := a.dsp.Process(pcm)
+	out := a.dsp.Process(a.pauses.Process(pcm))
 	if a.stretch != nil {
 		out = a.stretch.Process(out)
-		a.lastFeed = time.Now()
 	}
+	a.lastFeed = time.Now()
 	a.feed(r, out)
 }
 
-func (a *CascadeAgent) flushStretch() {
+// stillInside is the end of the voice that play is still holding back.
+func (a *CascadeAgent) stillInside() []float32 {
+	out := a.dsp.Process(a.pauses.Flush())
+	if a.stretch != nil {
+		out = append(a.stretch.Process(out), a.stretch.Flush()...)
+	}
+	return out
+}
+
+func (a *CascadeAgent) feedRest() {
 	a.lastFeed = time.Time{}
 	if r := a.reply; r != nil && r.active && !r.hold {
-		a.feed(r, a.stretch.Flush())
+		a.feed(r, a.stillInside())
 	}
 }
 

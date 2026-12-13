@@ -1018,6 +1018,34 @@ func TestCascadeGoodbyeWithoutEndCall(t *testing.T) {
 	}
 }
 
+// Asking something and hanging up in the same breath is a mistake of the model: she asks, and stays on the line.
+func TestCascadeNeverEndsWithAQuestion(t *testing.T) {
+	f := newFakeChain(t)
+	f.brain = func(n int, _ map[string]any) fakeAnswer {
+		if n == 0 {
+			return fakeAnswer{tools: []llmCall{{"c1", "end_call", `{"aloud":"සොරි Sir, ආයෙත් කියන්න පුළුවන්ද?"}`}}}
+		}
+		return fakeAnswer{tools: []llmCall{{"c2", "end_call", `{"aloud":"ස්තූතියි Sir, සුබ දවසක්!"}`}}}
+	}
+	c := newTestCall(t, f, nil)
+	c.answer()
+	c.talk(400)
+	c.quiet(2500)
+	select {
+	case fc := <-c.tools:
+		t.Fatalf("unexpected %s", fc.Name)
+	default:
+	}
+	if !strings.Contains(f.said(), "ආයෙත් කියන්න") {
+		t.Fatalf("said %q", f.said())
+	}
+	c.talk(400)
+	c.quiet(700)
+	if fc := c.tool(); fc.Name != "end_call" || len(fc.Args) != 0 {
+		t.Fatal(fc)
+	}
+}
+
 func TestCascadeOpeningLineIsNoGoodbye(t *testing.T) {
 	f := newFakeChain(t)
 	c := newTestCall(t, f, func(o *CascadeOptions) { o.Greeting = "Acme, ආයුබෝවන්!" })

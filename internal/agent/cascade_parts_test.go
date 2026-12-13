@@ -153,16 +153,16 @@ func TestToolsAskForWordsFirst(t *testing.T) {
 		{Name: "check_availability", Description: "d", Parameters: json.RawMessage(`{"type":"object","properties":{"date":{"type":"string"}},"required":["date"]}`)},
 		{Name: "end_call", Parameters: json.RawMessage(`{"type":"object","properties":{}}`)}, {Name: "x"},
 	})
-	for i, want := range []string{`"required":["say","date"]`, `"required":["say"]`, `"required":["say"]`} {
+	for i, want := range []string{`"required":["aloud","date"]`, `"required":["aloud"]`, `"required":["aloud"]`} {
 		p := string(out[i]["function"].(map[string]any)["parameters"].(json.RawMessage))
-		if !json.Valid([]byte(p)) || !strings.Contains(p, want) || !strings.Contains(p, `"properties":{"say":{`) || !strings.Contains(p, `"type":"object"`) {
+		if !json.Valid([]byte(p)) || !strings.Contains(p, want) || !strings.Contains(p, `"properties":{"aloud":{`) || !strings.Contains(p, `"type":"object"`) {
 			t.Errorf("%d: %s", i, p)
 		}
 	}
 	if p := string(out[0]["function"].(map[string]any)["parameters"].(json.RawMessage)); !strings.Contains(p, `"date":{"type":"string"}`) {
 		t.Error(p)
 	}
-	for in, want := range map[string]string{`{"say":"හරි`: "", `{"say":"හරි"`: "හරි", `{ "say" : "a \"b\" \\"`: `a "b" \`, `{"name":"k","say":"x"}`: ""} {
+	for in, want := range map[string]string{`{"aloud":"හරි"`: "හරි", `{"aloud":"හ`: "", `{"say":"හරි`: "", `{"say":"හරි"`: "හරි", `{ "say" : "a \"b\" \\"`: `a "b" \`, `{"name":"k","say":"x"}`: ""} {
 		if got, ok := saidIn(in); got != want || ok != (want != "") {
 			t.Errorf("%s → %q %v", in, got, ok)
 		}
@@ -202,7 +202,12 @@ func TestLooksMisheard(t *testing.T) {
 		{"not interested", []map[string]any{q, msg("user", "එපා")}, false},
 		{"tamil thanks", []map[string]any{q, msg("user", "சரி நன்றி")}, false},
 		{"english no", []map[string]any{q, msg("user", "no")}, false},
-		{"long answer", []map[string]any{q, msg("user", "a b c d e f")}, false},
+		{"long odd answer", []map[string]any{q, msg("user", "විනාඩි දෙක තුනක් තමයි ඉතින් බූන්දි ටික දාන්න නිකන්නේ අර.")}, true},
+		{"long goodbye", []map[string]any{q, msg("user", "හරි මට මේ ගැන පොඩ්ඩක් බලලා තමයි කියන්න වෙන්නේ, ස්තූතියි")}, false},
+		{"will tell you", []map[string]any{q, msg("user", "හරි මම මේ ගැන ගෙදර අයත් එක්ක බලලා කියන්නම්")}, false},
+		{"will call you", []map[string]any{q, msg("user", "okay I'll call you when I decide about it")}, false},
+		{"half a sentence over her", []map[string]any{msg("assistant", "Messages සහ calls …"), msg("user", "මුලින්ම")}, true},
+		{"okay then over her", []map[string]any{msg("assistant", "අපේ team එකෙන් …"), msg("user", "හරි එහෙනම්")}, false},
 		{"no question", []map[string]any{msg("assistant", "හරි, හෙට කතා කරමු."), msg("user", "හරි")}, false},
 		{"anything else", []map[string]any{msg("assistant", "හරි. තව මොනවාහරි දැනගන්න ඕනෙද?"), msg("user", "හරි")}, false},
 		{"question inside a tool", append(tool("capture_lead", "කීයක් එනවද?"), msg("user", "එනවා")), true},

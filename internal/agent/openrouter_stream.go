@@ -38,7 +38,7 @@ type llmConfig struct {
 // errNoGoodbye: the model wanted to end the call although the caller only gave a short, unclear answer.
 var errNoGoodbye = errors.New("end_call after an unclear answer")
 
-const stayCue = "The caller has not said goodbye and is still on the line; their last line was probably misheard. Don't end the call. Ask your last question again in other words, in one short sentence."
+const stayCue = "The caller has not said goodbye and is still on the line; their last line was probably misheard. Don't end the call. If you understand what they said, go on with it; if not, ask your last question again in other words, in one short sentence."
 
 type llmCall struct{ ID, Name, Args string }
 
@@ -59,8 +59,10 @@ type llmResult struct {
 }
 
 // sayField is added to every tool: the words that go with it. The model rarely speaks in the same message as a tool call, so
-// without this the caller would hear silence (or a filler) and wait for a second answer.
-const sayField = "say"
+// without this the caller would hear silence (or a filler) and wait for a second answer. The model fills in the fields in
+// alphabetical order, whatever order they are declared in, so the name must sort before all others for the words to come
+// first. ("_say" does too, but with it the model ended calls by mistake three times as often.)
+const sayField = "aloud"
 
 const (
 	saySaves = "What you say to the caller now, in their language. This tool only saves something, so this is your whole reply to what they just said, with your next question if you have one. Never mention saving or notes."
@@ -97,7 +99,6 @@ func withSay(t ToolDeclaration) json.RawMessage {
 	if len(props) < 2 || props[0] != '{' {
 		props = []byte("{}")
 	}
-	// Written by hand to keep it first: the model fills in the fields in this order, so the words arrive first.
 	var b bytes.Buffer
 	fmt.Fprintf(&b, `{%q:%s`, sayField, field)
 	if rest := bytes.TrimSpace(props[1:]); !bytes.HasPrefix(rest, []byte("}")) {
@@ -115,7 +116,7 @@ func withSay(t ToolDeclaration) json.RawMessage {
 	return raw
 }
 
-var sayStart = regexp.MustCompile(`^\s*\{\s*"say"\s*:\s*("(?:[^"\\]|\\.)*")`)
+var sayStart = regexp.MustCompile(`^\s*\{\s*"(?:aloud|say)"\s*:\s*("(?:[^"\\]|\\.)*")`)
 
 // saidIn returns the words of a tool call as soon as that field is complete.
 func saidIn(args string) (string, bool) {
@@ -355,7 +356,7 @@ func thinkOnce(parent context.Context, c llmConfig, model string, messages []map
 		}
 	}
 	r.text = text.String()
-	if c.stay { // something else was said first: keep that, but stay on the line
+	if c.stay || strings.HasSuffix(strings.TrimSpace(r.text), "?") { // a misheard line, or a question: keep the words, but stay on the line
 		r.calls = slices.DeleteFunc(r.calls, func(call llmCall) bool { return call.Name == "end_call" })
 	}
 	if r.err != nil { // a tool call that was cut off must not run
