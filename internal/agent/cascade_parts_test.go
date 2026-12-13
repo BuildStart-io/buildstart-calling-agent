@@ -168,3 +168,14 @@ func TestToolsAskForWordsFirst(t *testing.T) {
 		}
 	}
 }
+
+func TestSaidGoodbye(t *testing.T) {
+	for text, want := range map[string]bool{
+		"හරි, කතා කළාට ස්තූතියි. සුබ දවසක්.": true, "ස්තූතියි කසුන්, සුබ හවසක්! ": true, "Thanks, have a nice day!": true, "நன்றி, வணக்கம்.": true,
+		"ආයුබෝවන්, මොකක්ද ඕනේ?": false, "வணக்கம், தமிழில் பேசுகிறேன்.": false, "සුබ දවසක්! තව මොනවාහරි ඕනෙද?": false, "Goodbye messages are included.": false, "": false,
+	} {
+		if saidGoodbye(text) != want {
+			t.Errorf("%q: %v", text, !want)
+		}
+	}
+}

@@ -981,3 +981,50 @@ func TestCascadeSlowModelIsAskedAgain(t *testing.T) {
 		t.Fatalf("requests = %d, said %q", r, f.said())
 	}
 }
+
+// The model says goodbye but forgets end_call: the call still ends, unless the caller goes on talking.
+func TestCascadeGoodbyeWithoutEndCall(t *testing.T) {
+	f := newFakeChain(t)
+	f.brain = func(n int, _ map[string]any) fakeAnswer {
+		if n == 1 {
+			return fakeAnswer{words: []string{"ඔව්, කියන්න."}}
+		}
+		return fakeAnswer{tools: []llmCall{{"c1", "capture_lead", `{"say":"ස්තූතියි, සුබ දවසක්!"}`}}}
+	}
+	c := newTestCall(t, f, nil)
+	c.answer()
+	c.talk(400)
+	c.quiet(2500)
+	if fc := c.tool(); fc.Name != "capture_lead" {
+		t.Fatal(fc.Name)
+	}
+	c.talk(400) // one more question: not over yet
+	c.quiet(5000)
+	select {
+	case fc := <-c.tools:
+		t.Fatalf("unexpected %s", fc.Name)
+	default:
+	}
+	c.talk(400)
+	c.quiet(700)
+	if fc := c.tool(); fc.Name != "capture_lead" {
+		t.Fatal(fc.Name)
+	}
+	start := time.Now()
+	c.quiet(4000)
+	if fc := c.tool(); fc.Name != "end_call" || time.Since(start) < 3*time.Second {
+		t.Fatalf("%s after %v", fc.Name, time.Since(start))
+	}
+}
+
+func TestCascadeOpeningLineIsNoGoodbye(t *testing.T) {
+	f := newFakeChain(t)
+	c := newTestCall(t, f, func(o *CascadeOptions) { o.Greeting = "Acme, ආයුබෝවන්!" })
+	c.answer()
+	c.quiet(6000)
+	select {
+	case fc := <-c.tools:
+		t.Fatalf("unexpected %s", fc.Name)
+	default:
+	}
+}

@@ -2,6 +2,8 @@ package agent
 
 import (
 	"encoding/json"
+	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -27,6 +29,9 @@ func (h *callHistory) add(role, text string) {
 	h.items = append(h.items, historyItem{role: role, text: text})
 }
 func (h *callHistory) addReply(r *cascadeReply) { h.items = append(h.items, historyItem{reply: r}) }
+func (h *callHistory) callerSpoke() bool {
+	return slices.ContainsFunc(h.items, func(it historyItem) bool { return it.role == "user" && !strings.HasPrefix(it.text, "[") })
+}
 func (h *callHistory) messages() []map[string]any {
 	var out []map[string]any
 	for _, it := range h.items {
@@ -118,6 +123,13 @@ var recordOnlyTools = map[string]bool{"capture_lead": true, "record_campaign_out
 
 // lookupTools take a moment to find something out for the caller.
 var lookupTools = map[string]bool{"search_knowledge": true, "check_availability": true, "find_my_bookings": true, "quote_order": true}
+
+// Closing words at the very end of a line. "வணக்கம்" and "සුබ උදෑසනක්" also greet, so a question never counts as a goodbye.
+var goodbyeEnd = regexp.MustCompile(`(?i)(සුබ (දවසක්|දවසක් වේවා|හවසක්|සන්ධ්‍යාවක්|රාත්‍රියක්)|ආයුබෝවන්|இனிய நாள்|நல்ல நாளாக (இருக்கட்டும்|அமையட்டும்)|வணக்கம்|\b(good ?bye|bye|bye bye|have a (good|nice|great|lovely) (day|evening|night|one)))[\s.!,…]*$`)
+
+func saidGoodbye(text string) bool {
+	return !strings.Contains(text, "?") && goodbyeEnd.MatchString(strings.TrimSpace(text))
+}
 
 type fixedLines struct{ wait, look, bye string }
 

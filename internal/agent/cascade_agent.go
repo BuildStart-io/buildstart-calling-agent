@@ -120,6 +120,7 @@ const (
 	cascadePreRoll      = 400 * frameSamples / frameMs
 	cascadeSpareRetry   = 2 * time.Second
 	cascadeEndingWait   = 15 * time.Second
+	cascadeAfterGoodbye = 4 * time.Second // of silence, when the model said goodbye without end_call
 	cascadeMaxSTTFails  = 3
 	cascadeWaitLonger   = 13 * time.Second // on top of the silence time, when the caller asked to wait
 	cascadeMaxWaits     = 8
@@ -1434,7 +1435,17 @@ func (a *CascadeAgent) checkSilence(now time.Time) {
 	if a.quietFrom.After(from) {
 		from = a.quietFrom
 	}
-	if from.IsZero() || now.Sub(from) < time.Duration(a.cfg.TurnTimeoutS)*time.Second {
+	if from.IsZero() {
+		return
+	}
+	if quiet := now.Sub(from); quiet >= cascadeAfterGoodbye && a.history.callerSpoke() && saidGoodbye(a.reply.text) {
+		// Both are finished, but the model didn't use end_call.
+		a.log.Info("cascade: goodbye was said, ending the call")
+		a.emitLine()
+		a.ending = now
+		go a.callTool(llmCall{Name: "end_call", Args: "{}"})
+		return
+	} else if quiet < time.Duration(a.cfg.TurnTimeoutS)*time.Second {
 		return
 	}
 	a.emitLine()
