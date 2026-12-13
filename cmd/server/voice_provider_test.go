@@ -1,6 +1,8 @@
 package main
 
 import (
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -29,15 +31,43 @@ func TestCallPromptUnchangedBySplit(t *testing.T) {
 	}
 }
 
-// Configs without the elevenlabs: prefix (every global and wacaller agent) must stay on Gemini.
-func TestOnlyElevenLabsPrefixSelectsElevenLabs(t *testing.T) {
-	for _, v := range []string{"Aoede", "Leda", "", "models/gemini-3.1-flash-live-preview", "dialog-nipunika", "el:yasiru"} {
-		if _, _, ok := agent.ParseElevenLabsVoiceModel(v); ok {
-			t.Errorf("%q must not select ElevenLabs", v)
+// Only "eltts:" configs (written for local agents) get the local voice. Every global and wacaller agent stays on Gemini, and
+// its own voice name is used unchanged.
+func TestOnlyLocalConfigsLeaveGemini(t *testing.T) {
+	for _, v := range []string{"Aoede", "Leda", "", "models/gemini-3.1-flash-live-preview", "dialog-nipunika", "el:hasini", "eltts", "eltts:", "eltts:{}", "elevenlabs:agent_1:Orus:1.5"} {
+		if _, ok := agent.ParseCascadeVoiceModel(v); ok {
+			t.Errorf("%q must not select the local voice", v)
 		}
 	}
-	if id, fb, ok := agent.ParseElevenLabsVoiceModel("elevenlabs:agent_1:Orus"); !ok || id != "agent_1" || fb != "Orus" {
-		t.Fatal("elevenlabs voice model not parsed")
+	for _, v := range []string{"Aoede", "Leda", "", "models/gemini-3.1-flash-live-preview", "dialog-nipunika", "el:hasini"} {
+		if _, ok := agent.CascadeFallbackVoice(v); ok {
+			t.Errorf("%q: the Gemini voice name must be used as it is", v)
+		}
+	}
+	if v, ok := agent.CascadeFallbackVoice("elevenlabs:agent_1:Zephyr:1.1"); !ok || v != "Zephyr" {
+		t.Errorf("old config must give its fallback voice, got %q %v", v, ok)
+	}
+}
+
+// createCall picks the agent type from the config alone.
+func TestCreateCallVoice(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "g")
+	local := `eltts:{"voice_id":"v1","fallback":"Zephyr","speed":1.1}`
+	for _, c := range []struct {
+		model, el, or string
+		cascade       bool
+	}{
+		{"Aoede", "e", "o", false}, {"", "e", "o", false}, {"elevenlabs:agent_1:Zephyr", "e", "o", false},
+		{local, "e", "o", true}, {local, "", "o", false}, {local, "e", "", false},
+	} {
+		t.Setenv("ELEVENLABS_API_KEY", c.el)
+		t.Setenv("OPENROUTER_API_KEY", c.or)
+		lc := &landlineCall{log: slog.New(slog.NewTextHandler(io.Discard, nil)), direction: "outbound", phone: "+9477"}
+		va := lc.buildAgent(AgentConfigRow{VoiceModel: c.model, BusinessPrompt: "P"}, landlineCallOptions{}, 300)
+		if _, got := va.(*agent.CascadeAgent); got != c.cascade {
+			t.Errorf("%q el=%q or=%q: local voice = %v, want %v", c.model, c.el, c.or, got, c.cascade)
+		}
+		va.Close()
 	}
 }
 

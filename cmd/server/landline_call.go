@@ -351,7 +351,7 @@ func landlinePrompt(cfg AgentConfigRow, phone, direction, callContext string) st
 	return landlineContext(cfg, phone, direction, callContext) + cfg.BusinessPrompt
 }
 
-// landlineContext is the [LIVE CALL CONTEXT] block of landlinePrompt (ElevenLabs agents receive it as a variable).
+// landlineContext is the [LIVE CALL CONTEXT] block of landlinePrompt (the local voice receives it separately).
 func landlineContext(cfg AgentConfigRow, phone, direction, callContext string) string {
 	tzName := strings.TrimSpace(cfg.Timezone)
 	if tzName == "" {
@@ -378,11 +378,11 @@ func (c *landlineCall) buildAgent(cfg AgentConfigRow, opts landlineCallOptions, 
 	if g := strings.TrimSpace(opts.Greeting); g != "" {
 		greeting = g
 	}
-	// Local-market agents can talk through ElevenLabs (voice_model "elevenlabs:<agent id>:<fallback Gemini voice>").
-	elAgentID, elFallbackVoice, isElevenLabs := agent.ParseElevenLabsVoiceModel(cfg.VoiceModel)
+	// Local-market agents use the local voice (voice_model "eltts:{…}", see agent.CascadeAgent).
 	voice := strings.TrimSpace(cfg.VoiceModel)
-	if isElevenLabs {
-		voice = elFallbackVoice
+	localVoice, useLocalVoice := agent.ParseCascadeVoiceModel(cfg.VoiceModel)
+	if fb, isLocal := agent.CascadeFallbackVoice(cfg.VoiceModel); isLocal {
+		voice = fb
 	}
 	if voice == "" || strings.HasPrefix(voice, "dialog-") || strings.HasPrefix(voice, "piper-") || strings.HasPrefix(voice, "models/") {
 		voice = "Aoede"
@@ -439,21 +439,21 @@ func (c *landlineCall) buildAgent(cfg AgentConfigRow, opts landlineCallOptions, 
 		return gl
 	}
 
-	elKey := strings.TrimSpace(os.Getenv("ELEVENLABS_API_KEY"))
-	if isElevenLabs && elKey == "" {
-		c.log.Warn("landline agent uses ElevenLabs but ELEVENLABS_API_KEY is not set; using the Gemini fallback voice")
+	elKey, orKey := localVoiceKeys()
+	if useLocalVoice && (elKey == "" || orKey == "") {
+		c.log.Warn("landline agent uses the local voice but ELEVENLABS_API_KEY or OPENROUTER_API_KEY is not set; using the Gemini fallback voice")
+		useLocalVoice = false
 	}
-	if isElevenLabs && elKey != "" {
-		ea := agent.NewElevenLabsAgent(agent.ElevenLabsConfig{
-			APIKey:  elKey,
-			AgentID: elAgentID,
-			DynamicVariables: map[string]string{
-				"live_call_context": landlineContext(cfg, c.phone, c.direction, opts.Context),
-				"first_message":     greeting,
-			},
-			DeferStart: c.direction != "inbound",
-			Speed:      agent.ElevenLabsVoiceSpeed(cfg.VoiceModel),
-		}, c.log)
+	if useLocalVoice {
+		o := agent.CascadeOptions{
+			Config: localVoice, ElevenLabsKey: elKey, OpenRouterKey: orKey, STTKey: geminiAPIKeyForPlatform("global"),
+			Prompt: cfg.BusinessPrompt, CallContext: landlineContext(cfg, c.phone, c.direction, opts.Context),
+			Greeting: greeting, DeferStart: c.direction != "inbound",
+		}
+		if toolsOK {
+			o.Tools = tools
+		}
+		ea := agent.NewCascadeAgent(o, c.log)
 		ea.OnToolCall = onToolCall
 		ea.Fallback = func(midCall bool, transcript string) agent.VoiceAgent {
 			if midCall {
@@ -625,7 +625,7 @@ func (ls *landlineService) runCall(c *landlineCall, sc *sip.Call, peer *rtc.Peer
 		if c.clientRef != "" {
 			d["client_ref"] = c.clientRef
 		}
-		if voiceStats != nil { // ElevenLabs calls only
+		if voiceStats != nil { // local voice calls only
 			d["voice"] = voiceStats
 		}
 		ls.emit(c.line.AgentID, c.line.ID, c.partition(), "call.completed", d)

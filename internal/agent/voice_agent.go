@@ -2,8 +2,8 @@ package agent
 
 import "time"
 
-// VoiceAgent is what a call needs from the AI voice: Gemini Live (default) or ElevenLabs (local-market agents of the
-// global platform, chosen per agent by voice_model "elevenlabs:<agent id>:<fallback Gemini voice>").
+// VoiceAgent is what a call needs from the AI voice: Gemini Live (default) or CascadeAgent (local-market agents of the
+// global platform, chosen per agent by voice_model "eltts:{…}").
 type VoiceAgent interface {
 	Start() error
 	TriggerGreeting()
@@ -19,7 +19,7 @@ type VoiceAgent interface {
 }
 
 var _ VoiceAgent = (*GeminiLiveAgent)(nil)
-var _ VoiceAgent = (*ElevenLabsAgent)(nil)
+var _ VoiceAgent = (*CascadeAgent)(nil)
 
 // SetAudioCallbacks sets FeedAudio, OnInterrupt and OnTranscript (same as assigning the fields directly).
 func (g *GeminiLiveAgent) SetAudioCallbacks(feed func(pcm []float32), onInterrupt func(), onTranscript func(TranscriptMessage)) {

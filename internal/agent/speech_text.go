@@ -1,0 +1,102 @@
+package agent
+
+import (
+	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// emotionTagRe matches audio tags such as "[laughs softly]" or "[pleased]" in agent text.
+var emotionTagRe = regexp.MustCompile(`\[[^\[\]\n]{1,40}\]`)
+
+const maxTagRunes = 42
+
+// speechCleaner turns the model's streamed text into text that can be spoken: no [tags], markdown, emoji or line breaks.
+// Text is released at word ends, so a tag or word split over two pieces is handled whole. Nothing is released until there
+// is a letter or digit to say.
+type speechCleaner struct {
+	buf     string
+	started bool
+}
+
+func (c *speechCleaner) Push(delta string) string {
+	c.buf += delta
+	cut := strings.LastIndexFunc(c.buf, unicode.IsSpace)
+	if cut < 0 {
+		return ""
+	}
+	_, size := utf8.DecodeRuneInString(c.buf[cut:])
+	cut += size
+	if i := strings.LastIndexByte(c.buf[:cut], '['); i >= 0 && !strings.Contains(c.buf[i:cut], "]") && len([]rune(c.buf[i:])) < maxTagRunes {
+		cut = i // a tag that isn't complete yet
+	}
+	return c.release(cut)
+}
+
+func (c *speechCleaner) Flush() string { return c.release(len(c.buf)) }
+
+func (c *speechCleaner) release(n int) string {
+	out := cleanSpeech(c.buf[:n])
+	if !c.started && strings.IndexFunc(out, speakable) < 0 {
+		if n == len(c.buf) && strings.TrimSpace(out) == "" {
+			c.buf = ""
+		}
+		return "" // keep it: it belongs to the first word
+	}
+	c.started = true
+	c.buf = c.buf[n:]
+	return out
+}
+
+func speakable(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
+
+func cleanSpeech(s string) string {
+	s = emotionTagRe.ReplaceAllString(s, "")
+	var b strings.Builder
+	space := false
+	for _, r := range s {
+		switch {
+		case r == '*' || r == '#' || r == '`' || r == '_' || r == '~' || r == '|' || unicode.Is(unicode.So, r) || r == 0xFE0F:
+			continue
+		case (unicode.IsLetter(r) || unicode.IsMark(r)) && !unicode.In(r, unicode.Sinhala, unicode.Tamil, unicode.Latin, unicode.Common, unicode.Inherited):
+			continue // the model now and then slips in a letter of another script
+		case unicode.IsSpace(r):
+			if !space {
+				b.WriteByte(' ')
+			}
+			space = true
+			continue
+		}
+		space = false
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// speechLanguage is the language of a reply from its letters: "si", "ta" or "en" ("" when there are none). Sinhala and Tamil
+// sentences often carry English words, so a quarter of the letters is enough.
+func speechLanguage(text string) string {
+	var si, ta, all int
+	for _, r := range text {
+		if !unicode.IsLetter(r) {
+			continue
+		}
+		all++
+		switch {
+		case r >= 0x0D80 && r <= 0x0DFF:
+			si++
+		case r >= 0x0B80 && r <= 0x0BFF:
+			ta++
+		}
+	}
+	switch {
+	case all == 0:
+		return ""
+	case ta > si && ta*4 >= all:
+		return "ta"
+	case si*4 >= all:
+		return "si"
+	}
+	return "en"
+}

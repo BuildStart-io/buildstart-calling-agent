@@ -1,0 +1,1506 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"net"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"wacalls/internal/voip/media"
+)
+
+// CascadeAgent is the voice of local-market agents: Gemini listens (transcribe_live.go), GPT-6 Luna thinks
+// (openrouter_stream.go) and ElevenLabs speaks (eleven_tts.go). Turn-taking is our own (turn_detector.go). If one of the
+// three can't be used, the call continues on a Gemini Live agent built by Fallback. Global agents never reach this code.
+//
+// All conversation state belongs to one goroutine (loop). Everything else — callbacks from the call, network answers —
+// posts a function to it. Post never blocks, because the call answers and hangs up while holding its media lock. The small
+// mutex mu only guards what other goroutines read (playback clock, current line, totals) and is never held while calling out.
+type CascadeAgent struct {
+	opt CascadeOptions
+	cfg CascadeConfig
+	log *slog.Logger
+	stt sttConfig
+	llm llmConfig
+	tts ttsConfig
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	startOnce         sync.Once
+	greetingTriggered atomic.Bool
+	closed            atomic.Bool
+	enabled           atomic.Bool
+	callActive        atomic.Bool
+	hasSpokenWithPeer atomic.Bool
+	replying          atomic.Bool // a reply is being made or played (for end_call's wait)
+
+	postMu sync.Mutex
+	posted []func()
+	wake   chan struct{}
+
+	audioInCh chan []float32
+
+	// Loop state.
+	in        []float32
+	lastAudio time.Time
+	frameAt   time.Time
+	recent    []float32 // the last moments of caller audio, so the first word isn't lost
+	det       *turnDetector
+	turn      *callerTurn
+	history   callHistory
+	reply     *cascadeReply
+	spareEar  *ear
+	earRetry  time.Time
+	spareTTS  *mouth
+	ttsRetry  time.Time
+	lang      string
+	quietFrom time.Time // when the line went quiet
+	nudges    int
+	waits     int
+	ending    time.Time
+	sttFails  int
+	dsp       *media.VoiceMasteringEngine
+	stretch   *timeStretcher
+	lastFeed  time.Time
+
+	mu        sync.Mutex
+	playUntil time.Time
+	tail      []float32 // end of what was sent to the caller; its last part may not have been played yet
+	levels    []outLevel
+	line      *spokenLine
+	talk      strings.Builder
+	stats     cascadeStats
+
+	fbMu           sync.Mutex
+	fallback       VoiceAgent
+	fallbackReason string
+
+	FeedAudio    func(pcm []float32)
+	OnInterrupt  func()
+	OnTranscript func(msg TranscriptMessage)
+	OnToolCall   func(ctx context.Context, call FunctionCall) (map[string]any, error)
+	// Fallback builds a Gemini Live agent when this chain can't be used. midCall reports a failure during the
+	// conversation; transcript is what was said so far.
+	Fallback func(midCall bool, transcript string) VoiceAgent
+}
+
+// CascadeOptions is what one call needs besides the agent's voice configuration.
+type CascadeOptions struct {
+	Config                               CascadeConfig
+	ElevenLabsKey, OpenRouterKey, STTKey string
+
+	Prompt      string // the compiled business prompt, the same for every call so that it stays cached
+	CallContext string // the [LIVE CALL CONTEXT] block of this call
+	Greeting    string
+	Tools       []ToolDeclaration
+	// DeferStart prepares nothing until the call is answered (outgoing calls may never be).
+	DeferStart bool
+
+	// Tests point these at fake servers.
+	ElevenLabsBase, OpenRouterBase, GeminiWSBase, GeminiHTTPBase string
+}
+
+const (
+	cascadeMaxSpeed     = 1.5
+	cascadeToolTimeout  = 10 * time.Second
+	cascadeGoodbyeWait  = 8 * time.Second
+	cascadeMaxRounds    = 4
+	cascadeFlushAfter   = 120 * time.Millisecond
+	cascadeGapIsSilence = 120 * time.Millisecond
+	cascadePreRoll      = 400 * frameSamples / frameMs
+	cascadeSpareRetry   = 2 * time.Second
+	cascadeEndingWait   = 15 * time.Second
+	cascadeMaxSTTFails  = 3
+	cascadeWaitLonger   = 13 * time.Second // on top of the silence time, when the caller asked to wait
+	cascadeMaxWaits     = 8
+	speechRunesPerSec   = 14.0 // Hasini, before speeding up (measured); used only while a line is still being made
+)
+
+var errNoFallback = errors.New("cascade: no fallback configured")
+
+// One client for all calls: the connection to OpenRouter stays open between turns and calls.
+var cascadeHTTP = &http.Client{Transport: &http.Transport{
+	Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true, MaxIdleConnsPerHost: 20, IdleConnTimeout: 5 * time.Minute,
+	TLSHandshakeTimeout: 5 * time.Second, DialContext: (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+}}
+
+type outLevel struct {
+	at  time.Time
+	rms float64
+}
+
+// spokenLine is the reply being spoken, as far as the caller has heard it (guarded by mu).
+type spokenLine struct {
+	text    string
+	at      time.Time
+	fed     int  // samples sent to the caller
+	waiting int  // samples ready but not sent
+	allMade bool // no more audio will come
+	emitted bool
+}
+
+type cascadeStats struct {
+	turns, interrupted, noise, thrownAway, backupUsed, unheard, resumed int
+	replies, ttsChars                                                   int
+	sttSeconds, sttBackupSeconds                                        float64
+	usage                                                               llmUsage
+	delays                                                              []int
+}
+
+// callerTurn is one stretch of caller speech, from the first sound to 600 ms of silence.
+type callerTurn struct {
+	audio    []float32
+	ear      *ear
+	attempt  *attempt
+	lastLoud time.Time
+}
+
+// attempt is one try at hearing and answering a turn. It starts at the first short pause and is thrown away if the caller
+// goes on talking.
+type attempt struct {
+	cancel    context.CancelFunc
+	dropped   bool
+	confirmed bool // the caller has really finished
+	result    *heard
+	reply     *cascadeReply
+	lastLoud  time.Time
+}
+
+// cascadeReply is one thing the agent says: the greeting, an answer, or a nudge after silence.
+type cascadeReply struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	active    bool // may be heard and may use tools
+	hold      bool // paused: the caller started talking; goes on if that was only noise
+	done      bool // nothing more will be said
+	cut       bool // ended early
+	canBeNone bool // saying nothing is a valid answer
+	ownWords  bool // the model has said something (not only a fixed line)
+
+	rounds     []llmRound
+	clean      speechCleaner
+	text       string
+	voice      *mouth
+	voiceTries int
+	spoken     []string // text sent to voice (to repeat it on a new connection)
+	open       int      // Finish calls still waiting for their last audio
+	thinking   bool
+	toolsWait  bool // tools are ready to run once the reply is active
+	toolsBusy  bool
+
+	held       []float32 // audio not yet allowed out
+	unplayed   []float32 // audio taken back at an interruption, already mastered
+	line       *spokenLine
+	heardRunes int
+	cacheKey   string
+	whole      []float32
+
+	lastLoud                       time.Time
+	heardMs, thinkMs               int64
+	source                         string
+	startedAt, firstWord, firstPCM time.Time
+	delayLogged                    bool
+}
+
+func NewCascadeAgent(o CascadeOptions, log *slog.Logger) *CascadeAgent {
+	if log == nil {
+		log = slog.Default()
+	}
+	def := func(p *string, v string) {
+		if *p = strings.TrimRight(strings.TrimSpace(*p), "/"); *p == "" {
+			*p = v
+		}
+	}
+	def(&o.ElevenLabsBase, elevenLabsBase)
+	def(&o.OpenRouterBase, openRouterBase)
+	def(&o.GeminiWSBase, geminiWSBase)
+	def(&o.GeminiHTTPBase, geminiHTTPBase)
+	if strings.TrimSpace(o.Greeting) == "" {
+		o.Greeting = "Hello" // same default as Gemini
+	}
+	o.Config.applyDefaults()
+	c := o.Config
+	ctx, cancel := context.WithCancel(context.Background())
+	a := &CascadeAgent{
+		opt: o, cfg: c, log: log.With("component", "cascade"), ctx: ctx, cancel: cancel,
+		stt: sttConfig{apiKey: o.STTKey, model: c.STTModel, backup: c.STTBackup, langs: c.STTLangs, vocab: c.Vocabulary,
+			backupAfter: time.Duration(c.STTBackupAfter) * time.Millisecond, wsBase: o.GeminiWSBase, httpBase: o.GeminiHTTPBase, http: cascadeHTTP},
+		llm: llmConfig{apiKey: o.OpenRouterKey, model: c.LLM, spare: c.LLMSpare, effort: c.Thinking, tools: llmTools(o.Tools), base: o.OpenRouterBase, http: cascadeHTTP},
+		tts: ttsConfig{apiKey: o.ElevenLabsKey, voiceID: c.VoiceID, model: c.TTSModel, dict: c.Dictionary, lang: c.Lang,
+			stability: c.Stability, similarity: c.Similarity, base: o.ElevenLabsBase},
+		wake: make(chan struct{}, 1), audioInCh: make(chan []float32, 200),
+		det: newTurnDetector(c), lang: c.Lang, dsp: media.NewVoiceMasteringEngine(ttsSampleRate),
+	}
+	if c.Speed > 1 {
+		a.stretch = newTimeStretcher(c.Speed)
+	}
+	a.history.add("system", o.Prompt)
+	if s := strings.TrimSpace(o.CallContext); s != "" {
+		a.history.add("user", s)
+	}
+	a.enabled.Store(true)
+	go a.loop()
+	return a
+}
+
+// ─────────────────────────── VoiceAgent ───────────────────────────
+
+func (a *CascadeAgent) current() VoiceAgent {
+	a.fbMu.Lock()
+	defer a.fbMu.Unlock()
+	return a.fallback
+}
+
+func (a *CascadeAgent) Start() error {
+	if fb := a.current(); fb != nil {
+		return fb.Start()
+	}
+	if a.opt.DeferStart && !a.greetingTriggered.Load() {
+		return nil // prepared in TriggerGreeting, when the call is answered
+	}
+	a.startOnce.Do(func() { a.post(a.prepare) })
+	return nil
+}
+
+func (a *CascadeAgent) TriggerGreeting() {
+	if a.greetingTriggered.Swap(true) {
+		return
+	}
+	a.callActive.Store(true)
+	if fb := a.current(); fb != nil {
+		fb.TriggerGreeting()
+		return
+	}
+	a.startOnce.Do(func() { a.post(a.prepare) })
+	time.AfterFunc(150*time.Millisecond, func() { a.post(a.answered) }) // same short settle time as the Gemini greeting
+}
+
+func (a *CascadeAgent) FeedCallerAudio(pcm16 []float32) {
+	if fb := a.current(); fb != nil {
+		fb.FeedCallerAudio(pcm16)
+		return
+	}
+	if !a.enabled.Load() || a.closed.Load() || !a.callActive.Load() || len(pcm16) == 0 {
+		return
+	}
+	a.hasSpokenWithPeer.Store(true)
+	select {
+	case a.audioInCh <- pcm16:
+	default: // drop the oldest chunk rather than block the media path
+		select {
+		case <-a.audioInCh:
+		default:
+		}
+		select {
+		case a.audioInCh <- pcm16:
+		default:
+		}
+	}
+}
+
+// SendSystemCue gives the agent background information without interrupting it (e.g. the 30-second warning).
+func (a *CascadeAgent) SendSystemCue(text string) {
+	if fb := a.current(); fb != nil {
+		fb.SendSystemCue(text)
+		return
+	}
+	if text != "" {
+		a.post(func() { a.history.add("system", text) })
+	}
+}
+
+// IsModelSpeaking is true while the agent's audio is still playing to the caller, or a reply is still being made.
+func (a *CascadeAgent) IsModelSpeaking() bool {
+	if fb := a.current(); fb != nil {
+		return fb.IsModelSpeaking()
+	}
+	return a.replying.Load() || a.playing()
+}
+
+func (a *CascadeAgent) playing() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return time.Now().Before(a.playUntil)
+}
+
+func (a *CascadeAgent) SetEnabled(enabled bool) {
+	a.enabled.Store(enabled)
+	if fb := a.current(); fb != nil {
+		fb.SetEnabled(enabled)
+		return
+	}
+	if !enabled { // a person took over the call
+		a.post(func() {
+			a.dropTurn()
+			a.stopReply()
+			a.quietFrom = time.Time{}
+		})
+	}
+}
+
+func (a *CascadeAgent) IsEnabled() bool {
+	if fb := a.current(); fb != nil {
+		return fb.IsEnabled()
+	}
+	return a.enabled.Load()
+}
+
+func (a *CascadeAgent) HasSpokenWithPeer() bool {
+	if fb := a.current(); fb != nil && fb.HasSpokenWithPeer() {
+		return true
+	}
+	return a.hasSpokenWithPeer.Load()
+}
+
+func (a *CascadeAgent) SetAudioCallbacks(feed func(pcm []float32), onInterrupt func(), onTranscript func(TranscriptMessage)) {
+	a.FeedAudio = feed
+	a.OnInterrupt = onInterrupt
+	a.OnTranscript = onTranscript
+	if fb := a.current(); fb != nil {
+		fb.SetAudioCallbacks(feed, onInterrupt, onTranscript)
+	}
+}
+
+// GoodbyeWait: audio arrives faster than it plays, so end_call may wait longer for the goodbye to finish.
+func (a *CascadeAgent) GoodbyeWait() time.Duration {
+	if fb := a.current(); fb != nil {
+		return GoodbyeWait(fb)
+	}
+	return cascadeGoodbyeWait
+}
+
+// VoiceStats is added to call.completed (stored with the call: cost, reply delay, backups and fallbacks used).
+func (a *CascadeAgent) VoiceStats() map[string]any {
+	a.mu.Lock()
+	s := a.stats
+	delays := append([]int(nil), s.delays...)
+	a.mu.Unlock()
+	sort.Ints(delays)
+	pick := func(p float64) int {
+		if len(delays) == 0 {
+			return 0
+		}
+		return delays[min(len(delays)-1, int(p*float64(len(delays))))]
+	}
+	cached := 0.0
+	if s.usage.prompt > 0 {
+		cached = math.Round(1000*float64(s.usage.cached)/float64(s.usage.prompt)) / 10
+	}
+	sttCost := s.sttSeconds/60*0.0064 + s.sttBackupSeconds/60*0.0032
+	usd := func(v float64) float64 { return math.Round(v*1e5) / 1e5 }
+	out := map[string]any{
+		"provider": "gemini-stt+luna+elevenlabs-tts", "llm": a.cfg.LLM, "stt": a.cfg.STTModel, "tts": a.cfg.TTSModel,
+		"agent_turns": s.replies, "caller_turns": s.turns, "interrupted": s.interrupted, "resumed": s.resumed, "noise_ignored": s.noise,
+		"early_answers_dropped": s.thrownAway, "stt_backup_used": s.backupUsed, "stt_unheard": s.unheard,
+		"tts_chars": s.ttsChars, "stt_seconds": math.Round(s.sttSeconds), "llm_prompt_tokens": s.usage.prompt, "llm_output_tokens": s.usage.output,
+		"llm_cached_pct": cached, "reply_ms_p50": pick(.5), "reply_ms_p90": pick(.9),
+		"cost_usd": map[string]any{"tts": usd(ttsCost(s.ttsChars)), "stt": usd(sttCost), "llm": usd(s.usage.cost), "total": usd(ttsCost(s.ttsChars) + sttCost + s.usage.cost)},
+	}
+	a.fbMu.Lock()
+	if a.fallback != nil {
+		out["fallback"] = "gemini"
+		out["fallback_reason"] = a.fallbackReason
+	}
+	a.fbMu.Unlock()
+	return out
+}
+
+// Close never waits for the loop: it is called while the call holds its media lock.
+func (a *CascadeAgent) Close() {
+	if a.closed.Swap(true) {
+		return
+	}
+	a.emitLine()
+	a.cancel()
+	if fb := a.current(); fb != nil {
+		fb.Close()
+	}
+	st := a.VoiceStats()
+	a.log.Info("cascade: conversation closed", "caller_turns", st["caller_turns"], "reply_ms_p50", st["reply_ms_p50"], "reply_ms_p90", st["reply_ms_p90"],
+		"interrupted", st["interrupted"], "noise", st["noise_ignored"], "stt_backup", st["stt_backup_used"], "tts_chars", st["tts_chars"],
+		"cached_pct", st["llm_cached_pct"], "cost_usd", st["cost_usd"], "fallback", st["fallback"])
+}
+
+// ─────────────────────────── loop ───────────────────────────
+
+func (a *CascadeAgent) post(f func()) {
+	a.postMu.Lock()
+	a.posted = append(a.posted, f)
+	a.postMu.Unlock()
+	select {
+	case a.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (a *CascadeAgent) loop() {
+	tick := time.NewTicker(frameMs * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-a.wake:
+			a.postMu.Lock()
+			todo := a.posted
+			a.posted = nil
+			a.postMu.Unlock()
+			for _, f := range todo {
+				if a.ctx.Err() != nil || a.current() != nil {
+					return
+				}
+				f()
+			}
+		case pcm := <-a.audioInCh:
+			a.onCallerAudio(pcm)
+		case <-tick.C:
+			a.onTick(time.Now())
+		}
+		if a.current() != nil {
+			return // the fallback agent has the call now
+		}
+		r := a.reply
+		a.replying.Store(r != nil && r.active && !r.hold && !r.done && (r.text != "" || r.toolsBusy))
+	}
+}
+
+// prepare gets everything ready while the phone rings (or when an outgoing call is answered).
+func (a *CascadeAgent) prepare() {
+	a.refillSpares(time.Now())
+	r := a.newReply()
+	r.text = cleanSpeech(a.opt.Greeting)
+	r.rounds = []llmRound{{text: r.text}}
+	a.reply = r
+	a.history.addReply(r)
+	r.cacheKey = a.tts.cacheKey(r.text)
+	if pcm := spokenLines.get(r.cacheKey); pcm != nil {
+		r.held = pcm
+		r.done = true
+	} else {
+		a.say(r, r.text)
+		a.finishSpeech(r)
+	}
+	go a.cacheLines(a.tts, linesFor(a.lang))
+}
+
+// cacheLines makes the short fixed lines once per voice, so they can be played at once.
+func (a *CascadeAgent) cacheLines(c ttsConfig, l fixedLines) {
+	for _, text := range []string{l.wait, l.look, l.bye} {
+		key := c.cacheKey(text)
+		if spokenLines.get(key) != nil {
+			continue
+		}
+		pcm, err := speakLine(a.ctx, c, text)
+		if err != nil {
+			if a.ctx.Err() == nil {
+				a.log.Warn("cascade: fixed line not prepared", "err", redactErr(err))
+			}
+			return
+		}
+		a.mu.Lock()
+		a.stats.ttsChars += runeCount(text)
+		a.mu.Unlock()
+		spokenLines.put(key, pcm)
+	}
+}
+
+func (a *CascadeAgent) answered() {
+	if r := a.reply; r != nil && !r.active {
+		a.activate(r)
+	}
+}
+
+func (a *CascadeAgent) onTick(now time.Time) {
+	if !a.callActive.Load() || !a.enabled.Load() {
+		return
+	}
+	// The phone sends nothing while the caller is silent, so missing audio counts as silence.
+	if a.frameAt.IsZero() {
+		a.frameAt = now
+	}
+	if now.Sub(a.lastAudio) > cascadeGapIsSilence {
+		a.in = a.in[:0]
+		for silence := make([]float32, frameSamples); now.Sub(a.frameAt) >= frameMs*time.Millisecond; a.frameAt = a.frameAt.Add(frameMs * time.Millisecond) {
+			if now.Sub(a.frameAt) > time.Second {
+				a.frameAt = now.Add(-time.Second)
+			}
+			a.frame(silence, now)
+		}
+	}
+	if a.stretch != nil && !a.lastFeed.IsZero() && now.Sub(a.lastFeed) > cascadeFlushAfter {
+		a.flushStretch()
+	}
+	a.refillSpares(now)
+	a.checkSilence(now)
+	if r := a.reply; r != nil && r.done && !r.hold && !a.playing() {
+		a.emitLine()
+	}
+}
+
+func (a *CascadeAgent) onCallerAudio(pcm []float32) {
+	if !a.enabled.Load() || !a.callActive.Load() {
+		return
+	}
+	now := time.Now()
+	a.lastAudio, a.frameAt = now, now
+	a.in = append(a.in, pcm...)
+	for len(a.in) >= frameSamples {
+		a.frame(a.in[:frameSamples:frameSamples], now)
+		a.in = a.in[frameSamples:]
+	}
+	a.in = append([]float32(nil), a.in...)
+}
+
+// frame handles 20 ms of caller audio.
+func (a *CascadeAgent) frame(pcm []float32, now time.Time) {
+	if !a.ending.IsZero() {
+		if now.Sub(a.ending) < cascadeEndingWait {
+			return // the goodbye is playing and the call is about to end
+		}
+		a.ending = time.Time{}
+	}
+	a.recent = append(a.recent, pcm...)
+	if n := len(a.recent) - 2*ttsSampleRate; n > 0 {
+		a.recent = a.recent[n:]
+	}
+	speaking, agentLevel := a.agentLevel(now)
+	level := frameLevel(pcm)
+	ev := a.det.push(level, agentLevel, speaking)
+	if t := a.turn; t != nil && ev != turnStart {
+		t.audio = append(t.audio, pcm...)
+		if t.attempt == nil && ev != turnResume {
+			t.ear.Audio(pcm)
+		}
+		if level >= speechLevel && t.attempt == nil {
+			t.lastLoud = now
+		}
+	}
+	switch ev {
+	case turnStart:
+		a.startTurn(now, speaking)
+	case turnEarly:
+		a.tryAnswer(now)
+	case turnResume:
+		a.resumeTurn(now)
+	case turnEnd:
+		a.endTurn(now)
+	}
+}
+
+// agentLevel: is the agent being heard right now, and the loudest it was in the last 400 ms.
+func (a *CascadeAgent) agentLevel(now time.Time) (bool, float64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	from := now.Add(-400 * time.Millisecond)
+	drop := 0
+	peak := 0.0
+	for _, l := range a.levels {
+		if l.at.After(now) {
+			break
+		}
+		if l.at.Before(from) {
+			drop++
+			continue
+		}
+		peak = max(peak, l.rms)
+	}
+	a.levels = a.levels[drop:]
+	return now.Before(a.playUntil), peak
+}
+
+// ─────────────────────────── caller turns ───────────────────────────
+
+func (a *CascadeAgent) startTurn(now time.Time, overAgent bool) {
+	n := min(len(a.recent), a.det.length*frameSamples+cascadePreRoll)
+	t := &callerTurn{audio: append([]float32(nil), a.recent[len(a.recent)-n:]...), lastLoud: now}
+	t.ear = a.takeEar()
+	t.ear.Start()
+	t.ear.Audio(t.audio)
+	a.turn = t
+	a.nudges, a.waits, a.quietFrom = 0, 0, time.Time{}
+	if overAgent {
+		a.interrupt()
+	} else if a.reply != nil && !a.reply.done {
+		a.reply.hold = true // wait: if this is only noise, the answer goes on
+	}
+}
+
+// tryAnswer runs at the first short pause: ask for the text and start answering, without playing anything yet.
+func (a *CascadeAgent) tryAnswer(now time.Time) {
+	t := a.turn
+	if t == nil {
+		return
+	}
+	t.ear.End()
+	ctx, cancel := context.WithCancel(a.ctx)
+	at := &attempt{cancel: cancel, lastLoud: t.lastLoud}
+	t.attempt = at
+	e, audio, stt := t.ear, append([]float32(nil), t.audio...), a.sttNow()
+	a.mu.Lock()
+	a.stats.sttSeconds += float64(len(audio)) / ttsSampleRate
+	a.mu.Unlock()
+	go func() {
+		h := hear(ctx, e, audio, stt)
+		e.Close()
+		a.post(func() { a.onHeard(at, h, len(audio)) })
+	}()
+}
+
+// resumeTurn: the caller only paused. Throw the early answer away and have the whole turn heard again, so the sentence isn't
+// cut in two.
+func (a *CascadeAgent) resumeTurn(now time.Time) {
+	t := a.turn
+	if t == nil {
+		return
+	}
+	if t.attempt != nil {
+		t.attempt.drop()
+		t.attempt = nil
+		a.mu.Lock()
+		a.stats.thrownAway++
+		a.mu.Unlock()
+	}
+	t.lastLoud = now
+	t.ear = a.takeEar()
+	t.ear.Start()
+	t.ear.Audio(t.audio)
+}
+
+func (at *attempt) drop() {
+	at.dropped = true
+	at.cancel()
+	if at.reply != nil {
+		at.reply.cancel()
+	}
+}
+
+func (a *CascadeAgent) endTurn(now time.Time) {
+	t := a.turn
+	a.turn = nil
+	if t == nil || t.attempt == nil {
+		return
+	}
+	a.quietFrom = now
+	t.attempt.confirmed = true
+	a.settle(t.attempt)
+}
+
+func (a *CascadeAgent) dropTurn() {
+	a.det.reset()
+	if t := a.turn; t != nil {
+		a.turn = nil
+		t.ear.Close()
+		if t.attempt != nil {
+			t.attempt.drop()
+		}
+	}
+}
+
+func (a *CascadeAgent) onHeard(at *attempt, h heard, samples int) {
+	if at.dropped {
+		return
+	}
+	a.mu.Lock()
+	if h.source == "backup" {
+		a.stats.backupUsed++
+		a.stats.sttBackupSeconds += float64(samples) / ttsSampleRate
+	}
+	a.mu.Unlock()
+	if h.err != nil {
+		a.log.Warn("cascade: turn could not be heard", "err", redactErr(h.err), "ms", h.ms)
+		if a.sttFails++; a.sttFails >= cascadeMaxSTTFails {
+			a.fail("transcription_failed")
+			return
+		}
+	} else if h.text != "" {
+		a.sttFails = 0
+	}
+	at.result = &h
+	if h.text != "" { // start answering now; nothing is heard before the caller has really finished
+		r := a.newReply()
+		r.lastLoud, r.heardMs, r.source = at.lastLoud, h.ms, h.source
+		at.reply = r
+		a.think(r, append(a.messagesSoFar(), map[string]any{"role": "user", "content": h.text}))
+	}
+	a.settle(at)
+}
+
+// messagesSoFar is the conversation for a new answer: a reply that is paused or still playing counts only as far as it was heard.
+func (a *CascadeAgent) messagesSoFar() []map[string]any {
+	r := a.reply
+	if r == nil || r.cut || r.line == nil {
+		return a.history.messages()
+	}
+	a.mu.Lock()
+	left := 0
+	if d := time.Until(a.playUntil); d > 0 {
+		left = int(d * ttsSampleRate / time.Second)
+	}
+	n, all := r.line.heard(a.cfg.Speed, left)
+	a.mu.Unlock()
+	if all && r.done {
+		return a.history.messages()
+	}
+	r.cut, r.heardRunes = true, n
+	defer func() { r.cut, r.heardRunes = false, 0 }()
+	return a.history.messages()
+}
+
+// settle acts on a turn once both are known: what the caller said, and that they have finished.
+func (a *CascadeAgent) settle(at *attempt) {
+	if at.dropped || !at.confirmed || at.result == nil {
+		return
+	}
+	h := at.result
+	a.quietFrom = time.Now()
+	a.mu.Lock()
+	switch {
+	case h.err != nil:
+		a.stats.unheard++
+	case h.text == "":
+		a.stats.noise++
+	default:
+		a.stats.turns++
+	}
+	a.mu.Unlock()
+	if h.text == "" && h.err == nil { // noise: carry on as if nothing happened
+		a.log.Info("cascade: sound without words ignored", "ms", h.ms)
+		if a.reply != nil && a.reply.hold && a.turn == nil {
+			a.release(a.reply)
+		}
+		return
+	}
+	a.stopReply()
+	r := at.reply
+	if h.err != nil {
+		a.history.add("system", "The caller just said something, but the line was unclear and it could not be understood. Ask them to say it again, in one short sentence.")
+		r = a.newReply()
+		r.lastLoud = at.lastLoud
+		a.think(r, a.history.messages())
+	} else {
+		a.history.add("user", h.text)
+		a.transcript("user", h.text, time.Now())
+	}
+	a.reply = r
+	a.history.addReply(r)
+	if a.turn != nil { // already talking again
+		r.active, r.hold = true, true
+		a.beginLine(r)
+		return
+	}
+	a.activate(r)
+}
+
+// ─────────────────────────── replies ───────────────────────────
+
+func (a *CascadeAgent) newReply() *cascadeReply {
+	ctx, cancel := context.WithCancel(a.ctx)
+	return &cascadeReply{ctx: ctx, cancel: cancel, startedAt: time.Now()}
+}
+
+// think asks the model for the next round of a reply.
+func (a *CascadeAgent) think(r *cascadeReply, messages []map[string]any) {
+	r.thinking = true
+	r.rounds = append(r.rounds, llmRound{})
+	started := time.Now()
+	mayBeEmpty := r.canBeNone || r.ownWords
+	go func() {
+		res := think(r.ctx, a.llm, messages, mayBeEmpty, func(s string) {
+			a.post(func() {
+				if r.ctx.Err() != nil || r.done {
+					return
+				}
+				if r.firstWord.IsZero() {
+					r.firstWord, r.thinkMs = time.Now(), time.Since(started).Milliseconds()
+				}
+				a.addWords(r, r.clean.Push(s))
+			})
+		})
+		a.post(func() { a.onThought(r, res) })
+	}()
+}
+
+func (a *CascadeAgent) addWords(r *cascadeReply, words string) {
+	if words == "" {
+		return
+	}
+	if r.text != "" && !strings.HasSuffix(r.text, " ") && r.rounds[len(r.rounds)-1].text == "" {
+		words = " " + words
+	}
+	if l := speechLanguage(words); r.voice == nil && l != a.lang && (l == "si" || l == "ta") {
+		a.setLanguage(l) // before the voice opens, so this reply is already spoken in the right language
+	}
+	r.ownWords = true
+	r.text += words
+	r.rounds[len(r.rounds)-1].text += words
+	a.say(r, words)
+	a.syncLine(r)
+}
+
+func (a *CascadeAgent) onThought(r *cascadeReply, res llmResult) {
+	r.thinking = false
+	a.log.Info("cascade: thought", "model", res.model, "provider", res.provider, "tries", res.tries, "tools", len(res.calls), "prompt", res.usage.prompt, "cached", res.usage.cached, "dropped", r.ctx.Err() != nil)
+	a.mu.Lock()
+	a.stats.usage.prompt += res.usage.prompt
+	a.stats.usage.cached += res.usage.cached
+	a.stats.usage.output += res.usage.output
+	a.stats.usage.cost += res.usage.cost
+	a.mu.Unlock()
+	if r.ctx.Err() != nil || r.done {
+		return
+	}
+	if res.err != nil {
+		a.log.Warn("cascade: no answer from the model", "err", res.err)
+		if r.text == "" {
+			a.fail("model_failed")
+			return
+		}
+	}
+	a.addWords(r, r.clean.Flush())
+	r.clean = speechCleaner{}
+	rd := &r.rounds[len(r.rounds)-1]
+	if rd.text != "" {
+		a.finishSpeech(r)
+	}
+	for _, c := range res.calls {
+		if c.Name != "" {
+			if c.ID == "" {
+				c.ID = fmt.Sprintf("call_%d_%d", len(a.history.items), len(rd.calls))
+			}
+			rd.calls = append(rd.calls, c)
+		}
+	}
+	if len(rd.calls) > 0 {
+		r.toolsWait = true
+		a.runTools(r)
+	}
+	a.checkDone(r)
+}
+
+// activate lets a reply be heard and use its tools.
+func (a *CascadeAgent) activate(r *cascadeReply) {
+	r.active, r.hold = true, false
+	a.beginLine(r)
+	a.release(r)
+}
+
+func (a *CascadeAgent) beginLine(r *cascadeReply) {
+	a.emitLine() // the previous one
+	r.line = &spokenLine{}
+	a.mu.Lock()
+	a.line = r.line
+	a.stats.replies++
+	a.mu.Unlock()
+	a.syncLine(r)
+}
+
+// syncLine updates what Close needs to know about the line being spoken.
+func (a *CascadeAgent) syncLine(r *cascadeReply) {
+	if r.line == nil {
+		return
+	}
+	a.mu.Lock()
+	r.line.text = r.text
+	r.line.waiting = len(r.unplayed) + int(float64(len(r.held))/a.cfg.Speed)
+	r.line.allMade = r.done
+	a.mu.Unlock()
+}
+
+// release plays what was waiting and lets the reply go on.
+func (a *CascadeAgent) release(r *cascadeReply) {
+	if len(r.unplayed) > 0 {
+		a.mu.Lock()
+		a.stats.resumed++
+		a.mu.Unlock()
+		a.log.Info("cascade: false interruption, going on", "ms", len(r.unplayed)*1000/ttsSampleRate)
+	}
+	r.hold = false
+	if pcm := r.unplayed; len(pcm) > 0 {
+		r.unplayed = nil
+		a.feed(r, pcm)
+	}
+	if pcm := r.held; len(pcm) > 0 {
+		r.held = nil
+		a.play(r, pcm)
+	}
+	a.syncLine(r)
+	a.runTools(r)
+	a.checkDone(r)
+}
+
+// interrupt stops the agent at once. The reply is only paused: if the caller's sound has no words, it goes on.
+func (a *CascadeAgent) interrupt() {
+	r := a.reply
+	now := time.Now()
+	a.mu.Lock()
+	left := 0
+	if a.playUntil.After(now) {
+		left = min(len(a.tail), int(a.playUntil.Sub(now)*ttsSampleRate/time.Second))
+	}
+	rest := append([]float32(nil), a.tail[len(a.tail)-left:]...)
+	a.playUntil, a.tail, a.levels = now, nil, nil
+	if r != nil && r.line != nil {
+		r.line.fed -= left
+	}
+	a.stats.interrupted++
+	a.mu.Unlock()
+	if a.stretch != nil {
+		rest = append(rest, a.stretch.Flush()...)
+	}
+	a.lastFeed = time.Time{}
+	a.dsp.Reset()
+	if r != nil {
+		r.hold = true
+		r.unplayed = append(rest, r.unplayed...)
+		a.syncLine(r)
+	}
+	a.log.Info("cascade: caller interrupted (barge-in)")
+	if a.OnInterrupt != nil {
+		a.OnInterrupt()
+	}
+}
+
+// stopReply ends the current reply for good. History keeps only what the caller heard.
+func (a *CascadeAgent) stopReply() {
+	r := a.reply
+	if r == nil {
+		return
+	}
+	a.reply = nil
+	if a.playing() {
+		a.interrupt()
+	}
+	if r.line != nil {
+		a.mu.Lock()
+		n, all := r.line.heard(a.cfg.Speed, 0)
+		a.mu.Unlock()
+		if !all || !r.done {
+			r.cut, r.heardRunes = true, n
+		}
+	} else {
+		r.cut = true
+	}
+	r.done = true
+	r.cancel()
+	a.emitLine()
+}
+
+// heard returns how many characters of the line the caller has heard; left is what is still playing.
+func (l *spokenLine) heard(speed float64, left int) (int, bool) {
+	total := runeCount(l.text)
+	played := max(0, l.fed-left)
+	if l.allMade {
+		all := l.fed + l.waiting
+		if all == 0 || played >= all {
+			return total, true
+		}
+		return total * played / all, false
+	}
+	return min(total, int(float64(played)/ttsSampleRate*speed*speechRunesPerSec)), false
+}
+
+// emitLine reports the agent's line to the call log, as far as it was heard.
+func (a *CascadeAgent) emitLine() {
+	a.mu.Lock()
+	l := a.line
+	if l == nil || l.emitted {
+		a.mu.Unlock()
+		return
+	}
+	l.emitted = true
+	left := 0
+	if d := time.Until(a.playUntil); d > 0 {
+		left = int(d * ttsSampleRate / time.Second)
+	}
+	n, all := l.heard(a.cfg.Speed, left)
+	text, at := strings.TrimSpace(l.text), l.at
+	if !all {
+		text = cutAtWord(l.text, n)
+	}
+	a.mu.Unlock()
+	if text != "" {
+		if at.IsZero() {
+			at = time.Now()
+		}
+		a.transcript("assistant", text, at)
+	}
+}
+
+func (a *CascadeAgent) transcript(role, text string, at time.Time) {
+	a.mu.Lock()
+	if a.talk.Len() < 8000 {
+		who := "Caller"
+		if role == "assistant" {
+			who = "Agent"
+		}
+		a.talk.WriteString(who + ": " + text + "\n")
+	}
+	a.mu.Unlock()
+	if a.OnTranscript != nil {
+		a.OnTranscript(TranscriptMessage{Role: role, Text: text, Timestamp: at.UnixMilli()})
+	}
+}
+
+// checkDone closes a reply when there is nothing more to make.
+func (a *CascadeAgent) checkDone(r *cascadeReply) {
+	if r.done || r.thinking || r.toolsWait || r.toolsBusy || r.open > 0 {
+		return
+	}
+	r.done = true
+	if r.voice != nil {
+		r.voice.Close()
+		r.voice = nil
+	}
+	if l := speechLanguage(r.text); l != "" && l != a.lang && r.active && r.ownWords && runeCount(r.text) > 12 {
+		a.setLanguage(l)
+	}
+	if r.canBeNone && r.active && r.text == "" { // the caller asked for a moment: wait longer, and don't count it
+		a.nudges--
+		a.waits++
+		a.syncLine(r)
+		a.quietFrom = time.Now().Add(cascadeWaitLonger)
+		return
+	}
+	a.syncLine(r)
+	if a.reply == r && r.active {
+		a.quietFrom = time.Now()
+	}
+}
+
+func (a *CascadeAgent) setLanguage(l string) {
+	a.log.Info("cascade: language", "from", a.lang, "to", l)
+	a.lang = l
+	go a.cacheLines(a.ttsNow(), linesFor(l))
+}
+
+// ─────────────────────────── tools ───────────────────────────
+
+func (a *CascadeAgent) runTools(r *cascadeReply) {
+	if !r.toolsWait || !r.active || r.hold || r.done {
+		return
+	}
+	r.toolsWait, r.toolsBusy = false, true
+	i := len(r.rounds) - 1
+	rd := &r.rounds[i]
+	rd.ran, rd.results = true, make([]string, len(rd.calls))
+	calls := append([]llmCall(nil), rd.calls...)
+	onlyRecords, ends, looks := true, false, false
+	names := make([]string, 0, len(calls))
+	for _, c := range calls {
+		onlyRecords = onlyRecords && recordOnlyTools[c.Name]
+		ends = ends || c.Name == "end_call"
+		looks = looks || lookupTools[c.Name]
+		names = append(names, c.Name)
+	}
+	spoken := strings.TrimSpace(rd.text) != ""
+	a.log.Info("cascade: tools", "names", strings.Join(names, ","), "with_words", spoken)
+	lines := linesFor(a.lang)
+	switch {
+	case ends && !r.ownWords:
+		a.sayFixed(r, lines.bye)
+	case !spoken && strings.TrimSpace(r.text) == "" && looks:
+		a.sayFixed(r, lines.look)
+	case !spoken && strings.TrimSpace(r.text) == "":
+		a.sayFixed(r, lines.wait)
+	}
+	// The reply is complete when the agent has spoken and the tools only save something; their results are kept for later.
+	goOn := !ends && !(spoken && onlyRecords) && len(r.rounds) < cascadeMaxRounds
+	if ends {
+		a.ending = time.Now()
+	}
+	go func() {
+		results := make([]string, len(calls))
+		run := func(k int) { results[k] = a.callTool(calls[k]) }
+		var wg sync.WaitGroup
+		for k, c := range calls {
+			if c.Name == "end_call" {
+				continue
+			}
+			wg.Add(1)
+			go func() { defer wg.Done(); run(k) }()
+		}
+		wg.Wait()
+		for k, c := range calls { // always last: it hangs up
+			if c.Name == "end_call" {
+				run(k)
+			}
+		}
+		a.post(func() {
+			copy(r.rounds[i].results, results)
+			r.toolsBusy = false
+			if goOn && r.ctx.Err() == nil && !r.done {
+				a.think(r, a.history.messages())
+				return
+			}
+			a.checkDone(r)
+		})
+	}()
+}
+
+// callTool runs a tool to the end even if the caller interrupts: it may have saved something.
+func (a *CascadeAgent) callTool(c llmCall) string {
+	if a.OnToolCall == nil {
+		return `{"error":"tool handler not configured"}`
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cascadeToolTimeout) // also finishes if the caller hangs up now
+	defer cancel()
+	args := toolArgs(c.Args)
+	delete(args, sayField)
+	res, err := a.OnToolCall(ctx, FunctionCall{ID: c.ID, Name: c.Name, Args: args})
+	switch {
+	case err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded):
+		res = map[string]any{"error": "timeout"}
+	case err != nil:
+		res = map[string]any{"error": err.Error()}
+	case res == nil:
+		res = map[string]any{"ok": true}
+	}
+	b, err := json.Marshal(res)
+	if err != nil {
+		return `{"error":"unencodable result"}`
+	}
+	return string(b)
+}
+
+// sayFixed says one of the short fixed lines, at once if it has been made before.
+func (a *CascadeAgent) sayFixed(r *cascadeReply, text string) {
+	if r.text != "" {
+		r.text += " "
+	}
+	r.text += text
+	r.rounds[len(r.rounds)-1].text = text
+	if pcm := spokenLines.get(a.ttsNow().cacheKey(text)); pcm != nil {
+		a.syncLine(r)
+		a.onVoice(r, pcm)
+		return
+	}
+	a.say(r, text)
+	a.finishSpeech(r)
+	a.syncLine(r)
+}
+
+// ─────────────────────────── voice ───────────────────────────
+
+func (a *CascadeAgent) ttsNow() ttsConfig {
+	c := a.tts
+	c.lang = a.lang
+	return c
+}
+
+// sttNow: callers who speak Tamil are heard clearly better with Tamil alone. The agent's own last reply decides.
+func (a *CascadeAgent) sttNow() sttConfig {
+	c := a.stt
+	if a.lang == "ta" {
+		c.langs = []string{"ta-IN"}
+	}
+	return c
+}
+
+func (a *CascadeAgent) say(r *cascadeReply, text string) {
+	if r.voice == nil {
+		a.openVoice(r)
+	}
+	r.spoken = append(r.spoken, text)
+	r.voice.Say(text)
+	a.mu.Lock()
+	a.stats.ttsChars += runeCount(text)
+	a.mu.Unlock()
+}
+
+const speechEnd = "\x00"
+
+func (a *CascadeAgent) finishSpeech(r *cascadeReply) {
+	if r.voice == nil {
+		return
+	}
+	r.open++
+	r.spoken = append(r.spoken, speechEnd)
+	r.voice.Finish()
+}
+
+func (a *CascadeAgent) openVoice(r *cascadeReply) {
+	m := a.takeMouth()
+	r.voice = m
+	m.sink.Store(&mouthSink{
+		audio: func(pcm []float32) { a.post(func() { a.onReplyAudio(r, m, pcm) }) },
+		turnDone: func() {
+			a.post(func() {
+				if r.voice != m || r.open == 0 {
+					return
+				}
+				if r.open--; r.open == 0 && r.cacheKey != "" && len(r.whole) > 0 {
+					spokenLines.put(r.cacheKey, r.whole)
+				}
+				a.checkDone(r)
+			})
+		},
+	})
+	go func() {
+		select {
+		case <-m.link.dead:
+			a.post(func() { a.onVoiceLost(r, m) })
+		case <-r.ctx.Done():
+			m.Close()
+		}
+	}()
+}
+
+// onVoiceLost: the connection closed before the reply was complete. Say it again on a new one if nothing was heard yet.
+func (a *CascadeAgent) onVoiceLost(r *cascadeReply, m *mouth) {
+	if r.voice != m || r.done || r.ctx.Err() != nil {
+		return
+	}
+	a.log.Warn("cascade: voice connection lost", "err", redactErr(m.link.Err()), "audio_yet", !r.firstPCM.IsZero())
+	r.voice = nil
+	if !r.firstPCM.IsZero() { // most of it was said; the rest is lost but the call goes on
+		r.open = 0
+		a.checkDone(r)
+		return
+	}
+	if r.voiceTries++; r.voiceTries > 1 {
+		a.fail("voice_failed")
+		return
+	}
+	a.openVoice(r)
+	for _, s := range r.spoken {
+		if s == speechEnd {
+			r.voice.Finish()
+		} else {
+			r.voice.Say(s)
+		}
+	}
+}
+
+func (a *CascadeAgent) onReplyAudio(r *cascadeReply, m *mouth, pcm []float32) {
+	if r.voice != m || r.ctx.Err() != nil || r.done {
+		return
+	}
+	if r.firstPCM.IsZero() {
+		r.firstPCM = time.Now()
+	}
+	if r.cacheKey != "" {
+		r.whole = append(r.whole, pcm...)
+	}
+	a.onVoice(r, pcm)
+}
+
+func (a *CascadeAgent) onVoice(r *cascadeReply, pcm []float32) {
+	if !r.active || r.hold {
+		r.held = append(r.held, pcm...)
+		a.syncLine(r)
+		return
+	}
+	a.play(r, pcm)
+}
+
+// play masters and speeds up a piece of the voice and sends it to the caller.
+func (a *CascadeAgent) play(r *cascadeReply, pcm []float32) {
+	out := a.dsp.Process(pcm)
+	if a.stretch != nil {
+		out = a.stretch.Process(out)
+		a.lastFeed = time.Now()
+	}
+	a.feed(r, out)
+}
+
+func (a *CascadeAgent) flushStretch() {
+	a.lastFeed = time.Time{}
+	if r := a.reply; r != nil && r.active && !r.hold {
+		a.feed(r, a.stretch.Flush())
+	}
+}
+
+func (a *CascadeAgent) feed(r *cascadeReply, out []float32) {
+	if len(out) == 0 || !a.enabled.Load() || a.closed.Load() {
+		return
+	}
+	now := time.Now()
+	a.mu.Lock()
+	if a.playUntil.Before(now) {
+		a.playUntil = now
+	}
+	for i := 0; i < len(out); i += frameSamples {
+		f := out[i:min(len(out), i+frameSamples)]
+		a.levels = append(a.levels, outLevel{a.playUntil.Add(time.Duration(i) * time.Second / ttsSampleRate), frameLevel(f)})
+	}
+	a.playUntil = a.playUntil.Add(time.Duration(len(out)) * time.Second / ttsSampleRate)
+	a.tail = append(a.tail, out...)
+	if n := len(a.tail) - int(a.playUntil.Sub(now)*ttsSampleRate/time.Second) - frameSamples; n > 4*ttsSampleRate {
+		a.tail = append([]float32(nil), a.tail[n:]...)
+	}
+	if r.line != nil {
+		if r.line.fed == 0 {
+			r.line.at = now
+		}
+		r.line.fed += len(out)
+	}
+	a.mu.Unlock()
+	if !r.delayLogged {
+		r.delayLogged = true
+		a.logDelay(r, now)
+	}
+	if a.FeedAudio != nil {
+		a.FeedAudio(out)
+	}
+}
+
+func (a *CascadeAgent) logDelay(r *cascadeReply, now time.Time) {
+	if r.lastLoud.IsZero() {
+		return
+	}
+	total := int(now.Sub(r.lastLoud).Milliseconds())
+	a.mu.Lock()
+	a.stats.delays = append(a.stats.delays, total)
+	a.mu.Unlock()
+	voice := int64(0)
+	if !r.firstWord.IsZero() && !r.firstPCM.IsZero() {
+		voice = r.firstPCM.Sub(r.firstWord).Milliseconds()
+	}
+	a.log.Info("cascade: reply", "delay_ms", total, "heard_ms", r.heardMs, "heard_by", r.source, "think_ms", r.thinkMs, "voice_ms", voice,
+		"rounds", len(r.rounds))
+}
+
+// ─────────────────────────── spare connections, silence, failure ───────────────────────────
+
+func (a *CascadeAgent) refillSpares(now time.Time) {
+	if a.lang == "" {
+		a.lang = a.cfg.Lang
+	}
+	stt := a.sttNow()
+	if !a.spareEar.usable(stt.langs) && now.After(a.earRetry) {
+		if a.spareEar != nil {
+			a.spareEar.Close()
+		}
+		a.spareEar = openEar(a.ctx, stt)
+		a.earRetry = now.Add(cascadeSpareRetry)
+	}
+	if !a.spareTTS.usable(a.lang) && now.After(a.ttsRetry) {
+		if a.spareTTS != nil {
+			a.spareTTS.Close()
+		}
+		a.spareTTS = openMouth(a.ctx, a.ttsNow())
+		a.ttsRetry = now.Add(cascadeSpareRetry)
+	}
+}
+
+func (a *CascadeAgent) takeEar() *ear {
+	stt := a.sttNow()
+	e := a.spareEar
+	if !e.usable(stt.langs) {
+		if e != nil {
+			e.Close()
+		}
+		e = openEar(a.ctx, stt)
+	}
+	a.spareEar = nil
+	a.earRetry = time.Time{}
+	a.refillSpares(time.Now())
+	return e
+}
+
+func (a *CascadeAgent) takeMouth() *mouth {
+	m := a.spareTTS
+	if !m.usable(a.lang) {
+		if m != nil {
+			m.Close()
+		}
+		m = openMouth(a.ctx, a.ttsNow())
+	}
+	a.spareTTS = nil
+	a.ttsRetry = time.Time{}
+	a.refillSpares(time.Now())
+	return m
+}
+
+// checkSilence says something when the caller has been quiet for a while after the agent finished.
+func (a *CascadeAgent) checkSilence(now time.Time) {
+	if a.turn != nil || !a.ending.IsZero() || (a.reply != nil && !a.reply.done) || a.reply == nil || !a.reply.active {
+		return
+	}
+	a.mu.Lock()
+	from := a.playUntil
+	a.mu.Unlock()
+	if a.quietFrom.After(from) {
+		from = a.quietFrom
+	}
+	if from.IsZero() || now.Sub(from) < time.Duration(a.cfg.TurnTimeoutS)*time.Second {
+		return
+	}
+	a.emitLine()
+	a.nudges++
+	cue := "The caller has said nothing for a while. If they asked you to wait, answer with nothing at all. Otherwise say one very short sentence to check that they are still there, or help them with your last question. Don't repeat yourself."
+	if a.nudges >= 3 || a.waits >= cascadeMaxWaits {
+		cue = "The caller has still said nothing. Say a short, polite goodbye and use end_call in the same message."
+	}
+	a.history.add("system", cue)
+	r := a.newReply()
+	r.canBeNone = true
+	a.reply = r
+	a.think(r, a.history.messages())
+	a.history.addReply(r)
+	a.activate(r)
+}
+
+// fail hands the call to the Gemini Live agent.
+func (a *CascadeAgent) fail(reason string) {
+	if a.closed.Load() || a.current() != nil {
+		return
+	}
+	midCall := a.callActive.Load() && (a.reply == nil || !a.reply.lastLoud.IsZero() || len(a.history.items) > 3)
+	if a.Fallback == nil {
+		a.log.Error("cascade: cannot go on", "reason", reason, "err", errNoFallback)
+		return
+	}
+	if a.playing() {
+		a.interrupt()
+	}
+	a.emitLine()
+	a.mu.Lock()
+	talk := a.talk.String()
+	a.mu.Unlock()
+	fb := a.Fallback(midCall, talk)
+	if fb == nil {
+		a.log.Error("cascade: cannot go on", "reason", reason, "err", errNoFallback)
+		return
+	}
+	fb.SetAudioCallbacks(a.FeedAudio, a.OnInterrupt, a.OnTranscript)
+	fb.SetEnabled(a.enabled.Load())
+	a.fbMu.Lock()
+	a.fallback, a.fallbackReason = fb, reason
+	a.fbMu.Unlock()
+	a.replying.Store(false)
+	a.log.Warn("cascade: call continues on the Gemini fallback voice", "reason", reason, "mid_call", midCall)
+	if a.closed.Load() { // hung up meanwhile
+		fb.Close()
+		return
+	}
+	a.dropTurn()
+	if a.spareEar != nil {
+		a.spareEar.Close()
+	}
+	if a.spareTTS != nil {
+		a.spareTTS.Close()
+	}
+	if a.reply != nil {
+		a.reply.cancel()
+	}
+	go func() {
+		if err := fb.Start(); err != nil {
+			a.log.Error("cascade: fallback did not start", "err", err)
+		}
+		if a.callActive.Load() {
+			fb.TriggerGreeting()
+		}
+	}()
+}

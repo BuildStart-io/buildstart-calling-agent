@@ -1,0 +1,136 @@
+package agent
+
+import (
+	"encoding/json"
+	"strings"
+)
+
+// llmRound is one answer of the model inside a reply: words, and the tools it used. A reply that uses a tool has a second
+// round, where the model continues with the result.
+type llmRound struct {
+	text    string
+	calls   []llmCall
+	results []string // JSON, filled in when the tool has finished
+	ran     bool     // the tools were started
+}
+
+// historyItem is a caller line, a note to the model, or one of the agent's replies.
+type historyItem struct {
+	role  string // "user" or "system"; "" for a reply
+	text  string
+	reply *cascadeReply
+}
+
+type callHistory struct{ items []historyItem }
+
+func (h *callHistory) add(role, text string) {
+	h.items = append(h.items, historyItem{role: role, text: text})
+}
+func (h *callHistory) addReply(r *cascadeReply) { h.items = append(h.items, historyItem{reply: r}) }
+func (h *callHistory) messages() []map[string]any {
+	var out []map[string]any
+	for _, it := range h.items {
+		if it.reply != nil {
+			out = append(out, it.reply.messages()...)
+			continue
+		}
+		out = append(out, map[string]any{"role": it.role, "content": it.text})
+	}
+	return out
+}
+
+// messages renders a reply as the model should remember it: only the words the caller heard, and every tool that ran with
+// its result (without them the model repeats the same tool).
+func (r *cascadeReply) messages() []map[string]any {
+	left := -1 // everything
+	if r.cut {
+		left = r.heardRunes
+	}
+	var out []map[string]any
+	for i := range r.rounds {
+		rd := &r.rounds[i]
+		text := strings.TrimSpace(rd.text)
+		if left >= 0 {
+			n := runeCount(rd.text)
+			if n > left {
+				text = cutAtWord(rd.text, left)
+			}
+			left = max(0, left-n)
+		}
+		msg := map[string]any{"role": "assistant", "content": text}
+		if rd.ran {
+			var calls []map[string]any
+			for _, c := range rd.calls {
+				args := toolArgs(c.Args)
+				if _, ok := args[sayField]; ok { // the same words twice would teach the model to repeat itself
+					args[sayField], msg["content"] = text, ""
+					text = ""
+				}
+				raw, _ := json.Marshal(args)
+				calls = append(calls, map[string]any{"id": c.ID, "type": "function", "function": map[string]any{"name": c.Name, "arguments": string(raw)}})
+			}
+			msg["tool_calls"] = calls
+		} else if text == "" { // nothing was heard of it
+			continue
+		}
+		out = append(out, msg)
+		if rd.ran {
+			for k, c := range rd.calls {
+				res := rd.results[k]
+				if res == "" {
+					res = `{"status":"still running"}`
+				}
+				out = append(out, map[string]any{"role": "tool", "tool_call_id": c.ID, "content": res})
+			}
+		}
+	}
+	return out
+}
+
+// cutAtWord keeps the first n characters, ending at a whole word, and marks the line as interrupted.
+func cutAtWord(text string, n int) string {
+	rs := []rune(text)
+	if n >= len(rs) {
+		return strings.TrimSpace(text)
+	}
+	s := string(rs[:max(n, 0)])
+	if i := strings.LastIndexAny(s, " \n"); i >= 0 {
+		s = s[:i]
+	} else {
+		s = ""
+	}
+	if s = strings.TrimSpace(s); s == "" {
+		return ""
+	}
+	return s + " …"
+}
+
+func toolArgs(raw string) map[string]any {
+	args := map[string]any{}
+	if strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &args)
+	}
+	return args
+}
+
+// recordOnlyTools just save something. When the agent has already said its reply, it doesn't need their result to go on.
+var recordOnlyTools = map[string]bool{"capture_lead": true, "record_campaign_outcome": true, "mark_do_not_contact": true, "end_call": true}
+
+// lookupTools take a moment to find something out for the caller.
+var lookupTools = map[string]bool{"search_knowledge": true, "check_availability": true, "find_my_bookings": true, "quote_order": true}
+
+type fixedLines struct{ wait, look, bye string }
+
+// Short lines for the moments when the model uses a tool without saying anything.
+var cannedLines = map[string]fixedLines{
+	"si": {"හරි, පොඩ්ඩක් ඉන්න.", "පොඩ්ඩක් ඉන්න, මම බලන්නම්.", "බොහොම ස්තූතියි. සුබ දවසක්!"},
+	"ta": {"சரி, ஒரு நிமிஷம்.", "ஒரு நிமிஷம், பார்த்து சொல்றேன்.", "ரொம்ப நன்றி. வணக்கம்!"},
+	"en": {"Okay, one moment please.", "One moment, let me check.", "Thank you so much. Goodbye!"},
+}
+
+func linesFor(lang string) fixedLines {
+	if l, ok := cannedLines[lang]; ok {
+		return l
+	}
+	return cannedLines["en"]
+}

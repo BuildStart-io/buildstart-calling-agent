@@ -87,6 +87,11 @@ func geminiAPIKeyForPlatform(platform string) string {
 	return strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
 }
 
+// localVoiceKeys are the two extra keys the local voice needs (its transcription uses the Gemini key).
+func localVoiceKeys() (elevenLabs, openRouter string) {
+	return strings.TrimSpace(os.Getenv("ELEVENLABS_API_KEY")), strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY"))
+}
+
 func (s *Session) buildCallPrompt(cfg AgentConfigRow, peerNum, direction, callContext string) string {
 	if s.platform != "global" && strings.TrimSpace(callContext) == "" {
 		return cfg.BusinessPrompt
@@ -94,8 +99,8 @@ func (s *Session) buildCallPrompt(cfg AgentConfigRow, peerNum, direction, callCo
 	return s.buildCallContext(cfg, peerNum, direction, callContext) + cfg.BusinessPrompt
 }
 
-// buildCallContext is the [LIVE CALL CONTEXT] block that buildCallPrompt puts before the business prompt. ElevenLabs
-// agents hold the business prompt themselves and receive this block as the live_call_context dynamic variable.
+// buildCallContext is the [LIVE CALL CONTEXT] block that buildCallPrompt puts before the business prompt. The local
+// voice (CascadeAgent) receives it separately, after the business prompt, so that the prompt stays cached between calls.
 func (s *Session) buildCallContext(cfg AgentConfigRow, peerNum, direction, callContext string) string {
 	tzName := strings.TrimSpace(cfg.Timezone)
 	if tzName == "" {
@@ -125,7 +130,7 @@ func (s *Session) buildCallContext(cfg AgentConfigRow, peerNum, direction, callC
 	return b.String()
 }
 
-// midCallApology is what the Gemini fallback says first when the line to ElevenLabs drops during a call, in the
+// midCallApology is what the Gemini fallback says first when the local voice fails during a call, in the
 // language of the agent's own greeting (Sinhala script → Sinhala).
 func midCallApology(greeting string) string {
 	for _, r := range greeting {
@@ -218,12 +223,12 @@ func (s *Session) createCall(callID, peerNum, direction string, preloaded *Agent
 
 		rawKey := geminiAPIKeyForPlatform(s.platform)
 		if rawKey != "" {
-			// Local-market agents can talk through ElevenLabs: voice_model "elevenlabs:<agent id>:<fallback Gemini voice>".
+			// Local-market agents use the local voice (Hasini): voice_model "eltts:{…}", see agent.CascadeAgent.
 			// Every other config takes the Gemini path below exactly as before.
-			elAgentID, elFallbackVoice, isElevenLabs := agent.ParseElevenLabsVoiceModel(cfg.VoiceModel)
 			voice := strings.TrimSpace(cfg.VoiceModel)
-			if isElevenLabs {
-				voice = elFallbackVoice
+			localVoice, useLocalVoice := agent.ParseCascadeVoiceModel(cfg.VoiceModel)
+			if fb, isLocal := agent.CascadeFallbackVoice(cfg.VoiceModel); isLocal {
+				voice = fb
 			}
 			if voice == "" || strings.HasPrefix(voice, "dialog-") || strings.HasPrefix(voice, "piper-") || strings.HasPrefix(voice, "models/") {
 				voice = "Aoede"
@@ -302,25 +307,25 @@ func (s *Session) createCall(callID, peerNum, direction string, preloaded *Agent
 				return gl
 			}
 
-			elKey := strings.TrimSpace(os.Getenv("ELEVENLABS_API_KEY"))
-			if isElevenLabs && elKey == "" {
-				s.log.Warn("agent uses ElevenLabs but ELEVENLABS_API_KEY is not set; using the Gemini fallback voice", "call_id", callID)
+			elKey, orKey := localVoiceKeys()
+			if useLocalVoice && (elKey == "" || orKey == "") {
+				s.log.Warn("agent uses the local voice but ELEVENLABS_API_KEY or OPENROUTER_API_KEY is not set; using the Gemini fallback voice", "call_id", callID)
+				useLocalVoice = false
 			}
-			if isElevenLabs && elKey != "" {
-				ea := agent.NewElevenLabsAgent(agent.ElevenLabsConfig{
-					APIKey:  elKey,
-					AgentID: elAgentID,
-					DynamicVariables: map[string]string{
-						"live_call_context": s.buildCallContext(cfg, peerNum, direction, opts.Context),
-						"first_message":     effectiveGreeting,
-					},
-					DeferStart: direction != "inbound",
-					Speed:      agent.ElevenLabsVoiceSpeed(cfg.VoiceModel),
-				}, s.log.With("call_id", callID))
+			if useLocalVoice {
+				o := agent.CascadeOptions{
+					Config: localVoice, ElevenLabsKey: elKey, OpenRouterKey: orKey, STTKey: rawKey,
+					Prompt: cfg.BusinessPrompt, CallContext: s.buildCallContext(cfg, peerNum, direction, opts.Context),
+					Greeting: effectiveGreeting, DeferStart: direction != "inbound",
+				}
+				if toolsOK {
+					o.Tools = tools
+				}
+				ea := agent.NewCascadeAgent(o, s.log.With("call_id", callID))
 				ea.OnToolCall = onToolCall
 				ea.SetAudioCallbacks(feed, onInterrupt, onTranscript)
 				ea.Fallback = func(midCall bool, transcript string) agent.VoiceAgent {
-					s.mgr.broker.recordCallEvent(callID, "voice_fallback", "ElevenLabs unavailable; continuing with the Gemini voice", fmt.Sprintf("mid_call=%v", midCall))
+					s.mgr.broker.recordCallEvent(callID, "voice_fallback", "The local voice is unavailable; continuing with the Gemini voice", fmt.Sprintf("mid_call=%v", midCall))
 					if midCall {
 						return newGemini(midCallApology(effectiveGreeting), prompt+midCallContext(transcript))
 					}
@@ -515,7 +520,7 @@ func (s *Session) wireCall(cm *call.CallManager, callID string) {
 					if clientRef != "" {
 						payload["client_ref"] = clientRef
 					}
-					if voiceStats != nil { // ElevenLabs calls only
+					if voiceStats != nil { // local voice calls only
 						payload["voice"] = voiceStats
 					}
 					s.enqueueGlobalEvent(context.Background(), s.id+":"+resolvedPeer.String(), "call.completed", payload)
