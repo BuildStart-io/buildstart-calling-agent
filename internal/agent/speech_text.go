@@ -12,6 +12,30 @@ var emotionTagRe = regexp.MustCompile(`\[[^\[\]\n]{1,40}\]`)
 
 const maxTagRunes = 42
 
+// gluedRe matches an English word with a Sinhala ending written onto it, such as "messagesවලට".
+var gluedRe = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+]*\p{Sinhala}[\p{Sinhala}\x{200c}\x{200d}]*`)
+
+// The voice's pronunciation list knows these as they are.
+var knownGlued = map[string]bool{"callsත්": true, "messagesත්": true, "packageත්": true}
+
+// unglue separates the two, as people write it. The voice knows "messages" but not "messagesවලට".
+func unglue(s string) string {
+	i := strings.IndexFunc(s, func(r rune) bool { return unicode.Is(unicode.Sinhala, r) })
+	word, end := s[:i], s[i:]
+	rs := []rune(end)
+	switch {
+	case knownGlued[strings.ToLower(word)+end]:
+		return s
+	case end == "ත්" && strings.HasSuffix(word, "s"):
+		return word + " වලත්"
+	case end == "ත්":
+		return word + " එකත්"
+	case unicode.IsMark(rs[0]) || (len(rs) == 2 && rs[1] == '\u0dca'): // a bare vowel sign or a single closing consonant
+		return s
+	}
+	return word + " " + end
+}
+
 // speechCleaner turns the model's streamed text into text that can be spoken: no [tags], markdown, emoji or line breaks.
 // Text is released at word ends, so a tag or word split over two pieces is handled whole. Nothing is released until there
 // is a letter or digit to say.
@@ -57,6 +81,15 @@ func cleanSpeech(s string) string {
 	space := false
 	for _, r := range s {
 		switch {
+		case r == ';': // pauses are written as people speak: full stops and commas
+			r = '.'
+		case r == '—' || r == '–' || r == '―':
+			if space || b.Len() == 0 {
+				continue
+			}
+			b.WriteString(", ")
+			space = true
+			continue
 		case r == '*' || r == '#' || r == '`' || r == '_' || r == '~' || r == '|' || unicode.Is(unicode.So, r) || r == 0xFE0F:
 			continue
 		case (unicode.IsLetter(r) || unicode.IsMark(r)) && !unicode.In(r, unicode.Sinhala, unicode.Tamil, unicode.Latin, unicode.Common, unicode.Inherited):
@@ -71,7 +104,7 @@ func cleanSpeech(s string) string {
 		space = false
 		b.WriteRune(r)
 	}
-	return b.String()
+	return gluedRe.ReplaceAllStringFunc(b.String(), unglue)
 }
 
 // speechLanguage is the language of a reply from its letters: "si", "ta" or "en" ("" when there are none). Sinhala and Tamil

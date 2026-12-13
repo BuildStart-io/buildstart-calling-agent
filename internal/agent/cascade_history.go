@@ -94,18 +94,10 @@ func (r *cascadeReply) messages() []map[string]any {
 
 // cutAtWord keeps the first n characters, ending at a whole word, and marks the line as interrupted.
 func cutAtWord(text string, n int) string {
-	rs := []rune(text)
-	if n >= len(rs) {
-		return strings.TrimSpace(text)
-	}
-	s := string(rs[:max(n, 0)])
-	if i := strings.LastIndexAny(s, " \n"); i >= 0 {
-		s = s[:i]
-	} else {
-		s = ""
-	}
-	if s = strings.TrimSpace(s); s == "" {
-		return ""
+	before, after := splitAtWord(text, n)
+	s := strings.TrimSpace(before)
+	if s == "" || after == "" {
+		return s
 	}
 	return s + " …"
 }
@@ -194,4 +186,33 @@ func linesFor(lang string) fixedLines {
 		return l
 	}
 	return cannedLines["en"]
+}
+
+// missedCue tells the model what the caller didn't hear, for its answer to the interruption only: without it, a price or an
+// answer that was cut off is lost. Very short rests aren't worth it.
+func missedCue(rest string) string {
+	if runeCount(rest) < 12 {
+		return ""
+	}
+	if rs := []rune(rest); len(rs) > 300 {
+		rest = string(rs[:300])
+	}
+	return "The caller started talking before your last line was finished and did not hear this part: \"" + rest + "\". First answer what they just said. Then, in this same reply, also give them what they missed if it was a price, an amount or the answer to something they asked, in your own natural words. Leave it out only if it was small talk or a question, or if they want to stop."
+}
+
+var saysSir = regexp.MustCompile(`(?i)\bsir\b|(^|[^\p{Sinhala}])සර්([^\p{Sinhala}]|$)`)
+var saysMadam = regexp.MustCompile(`(?i)\b(ma['’]?am|madam)\b|මැඩම්`)
+
+// addressNote: a caller who was greeted as Sir or Ma'am is addressed like that for the whole call. The model forgets it
+// unless it is said next to the conversation. Empty when the opening line uses neither, or both.
+func addressNote(greeting string) string {
+	greeting = noJoiners(greeting)
+	word, other, who := "Sir", "Ma'am", "a woman"
+	switch sir, madam := saysSir.MatchString(greeting), saysMadam.MatchString(greeting); {
+	case sir == madam:
+		return ""
+	case madam:
+		word, other, who = "Ma'am", "Sir", "a man"
+	}
+	return "\n\nHOW TO ADDRESS THIS CALLER\nYour opening line called them " + word + ". Keep calling them \"" + word + "\" in your replies, about every second one, the way people in Sri Lanka politely do on the phone. If they say they are " + who + " or ask for " + other + ", say \"" + other + "\" from then on."
 }

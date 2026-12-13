@@ -532,7 +532,7 @@ func TestCascadeBargeIn(t *testing.T) {
 		t.Fatalf("heard part = %q", cut)
 	}
 	ms := f.request(1)
-	if roles(ms) != "system,user,assistant,user,assistant,user" || ms[4]["content"] != cut || ms[5]["content"] != "ඕඩර් ගැන කියන්න" {
+	if roles(ms) != "system,user,assistant,user,assistant,user,system" || ms[4]["content"] != cut || ms[5]["content"] != "ඕඩර් ගැන කියන්න" || !strings.Contains(ms[6]["content"].(string), "රිපෝට් එකකුත් එවනවා.") {
 		t.Fatalf("messages = %v, want the heard part %q", ms, cut)
 	}
 }
@@ -1074,5 +1074,119 @@ func TestCascadeMisheardAnswerKeepsTheCall(t *testing.T) {
 	}
 	if ms := f.request(3); strings.Contains(fmt.Sprint(ms), stayCue) {
 		t.Fatal("the hint must not stay in the history")
+	}
+}
+
+// "ඔව්" while she explains something: she only pauses, then goes on with her sentence. Nothing is answered or lost.
+func TestCascadeListeningCallerDoesNotStopHer(t *testing.T) {
+	f := newFakeChain(t)
+	f.live = func(turn, _ int) (string, bool) {
+		return []string{"මොනවද?", "ඔව්.", "හරි මිස්", "ගාණ කීයද?"}[min(turn, 3)], false
+	}
+	f.brain = func(n int, _ map[string]any) fakeAnswer {
+		if n == 0 {
+			return fakeAnswer{words: wordsOf(longAnswer)}
+		}
+		return fakeAnswer{words: []string{"මේක කියන්න ඕනේ නැහැ."}, delay: 50 * time.Millisecond}
+	}
+	c := newTestCall(t, f, nil)
+	c.answer()
+	before, _, _ := c.rec.get()
+	c.talk(400)
+	c.quiet(700)
+	total := runeCount(longAnswer) * fakeSamplesPerRune
+	eventually(t, "whole reply made", func() bool { n, _, _ := c.rec.get(); return n == before+total })
+	for k := 1; k <= 2; k++ {
+		c.quiet(800)
+		c.talk(400)
+		c.quiet(1000)
+		if st := c.a.VoiceStats(); st["resumed"] != k || st["listening"] != k || st["caller_turns"] != 1 {
+			t.Fatalf("after %d: stats = %v", k, st)
+		}
+	}
+	if got := c.lines(); len(got) != 2 {
+		t.Fatalf("call log = %v", got)
+	}
+	c.quiet(500)
+	c.talk(500) // a real question still stops her
+	c.quiet(900)
+	eventually(t, "answer", func() bool { return len(c.lines()) >= 4 })
+	if got := c.lines(); !strings.HasSuffix(got[2], " …") || got[3] != "user: ගාණ කීයද?" {
+		t.Fatalf("call log = %v", got)
+	}
+	n, _, _ := f.count()
+	if ms := f.request(n - 1); ms[len(ms)-2]["content"] != "ගාණ කීයද?" || strings.Contains(fmt.Sprint(ms), "කියන්න ඕනේ නැහැ") {
+		t.Fatalf("messages = %v", ms)
+	}
+}
+
+// "ඔව්" in the middle of her closing question is the answer to it.
+func TestCascadeEarlyYesIsAnAnswer(t *testing.T) {
+	f := newFakeChain(t)
+	f.live = func(turn, _ int) (string, bool) {
+		return []string{"මොනවද?", "ඔව්."}[min(turn, 1)], false
+	}
+	f.brain = func(n int, _ map[string]any) fakeAnswer {
+		if n == 0 {
+			return fakeAnswer{words: wordsOf("හරි. මේ ගැන තව විස්තර ටිකක් දැන්ම ඔයාට WhatsApp එකෙන් එවන්න පුළුවන් නම් ඒක ඔයාට ලේසි වෙයිද?")}
+		}
+		return fakeAnswer{words: []string{"එවන්නම්."}}
+	}
+	c := newTestCall(t, f, nil)
+	c.answer()
+	c.talk(400)
+	c.quiet(2200)
+	c.talk(400)
+	c.quiet(1000)
+	eventually(t, "answer", func() bool { return strings.Contains(f.said(), "එවන්නම්.") && len(c.lines()) >= 4 })
+	if st := c.a.VoiceStats(); st["listening"] != 0 || st["caller_turns"] != 2 {
+		t.Fatalf("stats = %v", st)
+	}
+}
+
+// After an unfinished sentence the caller gets a little longer before she answers; a finished one is answered as fast as before.
+func TestCascadeWaitsForTheRestOfASentence(t *testing.T) {
+	f := newFakeChain(t)
+	f.live = func(turn, _ int) (string, bool) {
+		return []string{"මගේ", "මගේ ගාණ කීයද?"}[min(turn, 1)], false
+	}
+	c := newTestCall(t, f, nil)
+	c.answer()
+	c.talk(400)
+	c.quiet(840) // longer than the usual 600 ms
+	c.talk(500)
+	c.quiet(900)
+	eventually(t, "answer", func() bool { return len(c.lines()) >= 2 })
+	if got := c.lines(); got[1] != "user: මගේ ගාණ කීයද?" {
+		t.Fatalf("call log = %v", got)
+	}
+	if st := c.a.VoiceStats(); st["caller_turns"] != 1 || st["reply_ms_p50"].(int) > 750 {
+		t.Fatalf("stats = %v", st)
+	}
+}
+
+// A line that was interrupted at its very start never brings back the end of the line before it.
+func TestCascadeGoesBackOnlyInItsOwnLine(t *testing.T) {
+	a := NewCascadeAgent(CascadeOptions{Config: CascadeConfig{VoiceID: "v"}, Greeting: "x"}, nil)
+	a.Close()
+	tone := func(ms int, v float32) []float32 {
+		p := make([]float32, ms*16)
+		for i := range p {
+			p[i] = v * float32(1-2*(i%2))
+		}
+		return p
+	}
+	before := append(tone(1000, .2), append(tone(200, 0), tone(500, .2)...)...)
+	for _, c := range []struct {
+		this  []float32
+		again int // ms
+	}{{tone(400, .2), 0}, {append(tone(300, .2), append(tone(200, 0), tone(400, .2)...)...), 440}} {
+		r := a.newReply()
+		r.line = &spokenLine{text: "y", fed: len(c.this)}
+		a.reply, a.tail, a.playUntil = r, append(append([]float32(nil), before...), c.this...), time.Now().Add(-time.Millisecond)
+		a.interrupt()
+		if got := len(r.again) / 16; got != c.again {
+			t.Errorf("again = %d ms, want %d", got, c.again)
+		}
 	}
 }

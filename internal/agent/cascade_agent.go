@@ -124,7 +124,9 @@ const (
 	cascadeMaxSTTFails  = 3
 	cascadeWaitLonger   = 13 * time.Second // on top of the silence time, when the caller asked to wait
 	cascadeMaxWaits     = 8
-	speechRunesPerSec   = 14.0 // Hasini, before speeding up (measured); used only while a line is still being made
+	cascadeAlmostDone   = 1200 * ttsSampleRate / 1000 // so little was left of a line that "yes" is a reply to it, not listening
+	cascadeGoBack       = 2500 * time.Millisecond     // how far a paused line may go back to find the start of a phrase
+	speechRunesPerSec   = 14.0                        // Hasini, before speeding up (measured); used only while a line is still being made
 )
 
 var errNoFallback = errors.New("cascade: no fallback configured")
@@ -151,11 +153,11 @@ type spokenLine struct {
 }
 
 type cascadeStats struct {
-	turns, interrupted, noise, thrownAway, backupUsed, unheard, resumed int
-	replies, ttsChars                                                   int
-	sttSeconds, sttBackupSeconds                                        float64
-	usage                                                               llmUsage
-	delays                                                              []int
+	turns, interrupted, noise, thrownAway, backupUsed, unheard, resumed, listening int
+	replies, ttsChars                                                              int
+	sttSeconds, sttBackupSeconds                                                   float64
+	usage                                                                          llmUsage
+	delays                                                                         []int
 }
 
 // callerTurn is one stretch of caller speech, from the first sound to 600 ms of silence.
@@ -164,6 +166,7 @@ type callerTurn struct {
 	ear      *ear
 	attempt  *attempt
 	lastLoud time.Time
+	overHer  bool // it began while the agent was speaking; her line is paused
 }
 
 // attempt is one try at hearing and answering a turn. It starts at the first short pause and is thrown away if the caller
@@ -175,6 +178,7 @@ type attempt struct {
 	result    *heard
 	reply     *cascadeReply
 	lastLoud  time.Time
+	overHer   bool
 }
 
 // cascadeReply is one thing the agent says: the greeting, an answer, or a nudge after silence.
@@ -202,6 +206,7 @@ type cascadeReply struct {
 
 	held       []float32 // audio not yet allowed out
 	unplayed   []float32 // audio taken back at an interruption, already mastered
+	again      []float32 // the words just before it, said again when the line goes on
 	line       *spokenLine
 	heardRunes int
 	cacheKey   string
@@ -247,7 +252,7 @@ func NewCascadeAgent(o CascadeOptions, log *slog.Logger) *CascadeAgent {
 		a.stretch = newTimeStretcher(c.Speed)
 	}
 	a.history.add("system", o.Prompt)
-	if s := strings.TrimSpace(o.CallContext); s != "" {
+	if s := strings.TrimSpace(o.CallContext + addressNote(o.Greeting)); s != "" {
 		a.history.add("user", s)
 	}
 	a.enabled.Store(true)
@@ -402,7 +407,7 @@ func (a *CascadeAgent) VoiceStats() map[string]any {
 	usd := func(v float64) float64 { return math.Round(v*1e5) / 1e5 }
 	out := map[string]any{
 		"provider": "gemini-stt+luna+elevenlabs-tts", "llm": a.cfg.LLM, "stt": a.cfg.STTModel, "tts": a.cfg.TTSModel,
-		"agent_turns": s.replies, "caller_turns": s.turns, "interrupted": s.interrupted, "resumed": s.resumed, "noise_ignored": s.noise,
+		"agent_turns": s.replies, "caller_turns": s.turns, "interrupted": s.interrupted, "resumed": s.resumed, "listening": s.listening, "noise_ignored": s.noise,
 		"early_answers_dropped": s.thrownAway, "stt_backup_used": s.backupUsed, "stt_unheard": s.unheard,
 		"tts_chars": s.ttsChars, "stt_seconds": math.Round(s.sttSeconds), "llm_prompt_tokens": s.usage.prompt, "llm_output_tokens": s.usage.output,
 		"llm_cached_pct": cached, "reply_ms_p50": pick(.5), "reply_ms_p90": pick(.9),
@@ -630,6 +635,7 @@ func (a *CascadeAgent) startTurn(now time.Time, overAgent bool) {
 	t.ear.Audio(t.audio)
 	a.turn = t
 	a.nudges, a.waits, a.quietFrom = 0, 0, time.Time{}
+	t.overHer = overAgent || (a.reply != nil && a.reply.hold && len(a.reply.unplayed) > 0)
 	if overAgent {
 		a.interrupt()
 	} else if a.reply != nil && !a.reply.done {
@@ -645,8 +651,9 @@ func (a *CascadeAgent) tryAnswer(now time.Time) {
 	}
 	t.ear.End()
 	ctx, cancel := context.WithCancel(a.ctx)
-	at := &attempt{cancel: cancel, lastLoud: t.lastLoud}
+	at := &attempt{cancel: cancel, lastLoud: t.lastLoud, overHer: t.overHer}
 	t.attempt = at
+	a.det.pending = true
 	e, audio, stt := t.ear, append([]float32(nil), t.audio...), a.sttNow()
 	a.mu.Lock()
 	a.stats.sttSeconds += float64(len(audio)) / ttsSampleRate
@@ -712,6 +719,9 @@ func (a *CascadeAgent) onHeard(at *attempt, h heard, samples int) {
 	if at.dropped {
 		return
 	}
+	if a.turn != nil && a.turn.attempt == at {
+		a.det.pending, a.det.goesOn = false, h.err == nil && unfinished(h.text)
+	}
 	a.mu.Lock()
 	if h.source == "backup" {
 		a.stats.backupUsed++
@@ -732,9 +742,44 @@ func (a *CascadeAgent) onHeard(at *attempt, h heard, samples int) {
 		r := a.newReply()
 		r.lastLoud, r.heardMs, r.source = at.lastLoud, h.ms, h.source
 		at.reply = r
-		a.think(r, append(a.messagesSoFar(), map[string]any{"role": "user", "content": h.text}))
+		cue := ""
+		if at.overHer {
+			cue = missedCue(a.notHeard())
+		}
+		a.think(r, append(a.messagesSoFar(), map[string]any{"role": "user", "content": h.text}), cue)
 	}
 	a.settle(at)
+}
+
+// notHeard is the rest of a paused line that the caller hasn't heard, as far as it is known.
+func (a *CascadeAgent) notHeard() string {
+	r := a.reply
+	if r == nil || r.cut || r.line == nil || !r.hold {
+		return ""
+	}
+	a.mu.Lock()
+	n, all := r.line.heard(a.cfg.Speed, 0)
+	a.mu.Unlock()
+	if all {
+		return ""
+	}
+	_, rest := splitAtWord(r.text, n)
+	return rest
+}
+
+// goesOnAfter: the caller said something while the agent was speaking, but only to show they are listening, so her line goes on.
+func (a *CascadeAgent) goesOnAfter(at *attempt) bool {
+	r := a.reply
+	if !at.overHer || at.result.err != nil || r == nil || !r.active || !r.hold || r.line == nil || !justListening(at.result.text) {
+		return false
+	}
+	if r.done && len(r.unplayed)+len(r.held) < cascadeAlmostDone {
+		return false
+	}
+	a.mu.Lock()
+	n, _ := r.line.heard(a.cfg.Speed, 0)
+	a.mu.Unlock()
+	return !r.done || !yesWouldAnswer(r.text, n)
 }
 
 // messagesSoFar is the conversation for a new answer: a reply that is paused or still playing counts only as far as it was heard.
@@ -765,6 +810,17 @@ func (a *CascadeAgent) settle(at *attempt) {
 	}
 	h := at.result
 	a.quietFrom = time.Now()
+	if h.text != "" && a.goesOnAfter(at) {
+		a.log.Info("cascade: the caller is only listening, going on")
+		at.drop()
+		a.mu.Lock()
+		a.stats.listening++
+		a.mu.Unlock()
+		if a.turn == nil { // otherwise they are talking again, and that decides
+			a.release(a.reply)
+		}
+		return
+	}
 	a.mu.Lock()
 	switch {
 	case h.err != nil:
@@ -788,7 +844,7 @@ func (a *CascadeAgent) settle(at *attempt) {
 		a.history.add("system", "The caller just said something, but the line was unclear and it could not be understood. Ask them to say it again, in one short sentence.")
 		r = a.newReply()
 		r.lastLoud = at.lastLoud
-		a.think(r, a.history.messages())
+		a.think(r, a.history.messages(), "")
 	} else {
 		a.history.add("user", h.text)
 		a.transcript("user", h.text, time.Now())
@@ -810,14 +866,17 @@ func (a *CascadeAgent) newReply() *cascadeReply {
 	return &cascadeReply{ctx: ctx, cancel: cancel, startedAt: time.Now()}
 }
 
-// think asks the model for the next round of a reply.
-func (a *CascadeAgent) think(r *cascadeReply, messages []map[string]any) {
+// think asks the model for the next round of a reply. cue is a note for this answer only.
+func (a *CascadeAgent) think(r *cascadeReply, messages []map[string]any, cue string) {
 	r.thinking = true
 	r.rounds = append(r.rounds, llmRound{})
 	started := time.Now()
 	mayBeEmpty := r.canBeNone || r.ownWords
 	llm := a.llm
 	llm.stay = looksMisheard(messages)
+	if cue != "" {
+		messages = append(messages, map[string]any{"role": "system", "content": cue})
+	}
 	go func() {
 		res := think(r.ctx, llm, messages, mayBeEmpty, func(s string) {
 			a.post(func() {
@@ -929,7 +988,14 @@ func (a *CascadeAgent) release(r *cascadeReply) {
 		a.log.Info("cascade: false interruption, going on", "ms", len(r.unplayed)*1000/ttsSampleRate)
 	}
 	r.hold = false
+	defer func() { r.again = nil }()
 	if pcm := r.unplayed; len(pcm) > 0 {
+		if back := r.again; len(back) > 0 && r.line != nil {
+			a.mu.Lock()
+			r.line.fed = max(0, r.line.fed-len(back))
+			a.mu.Unlock()
+			pcm = append(append([]float32(nil), back...), pcm...)
+		}
 		r.unplayed = nil
 		a.feed(r, pcm)
 	}
@@ -952,10 +1018,13 @@ func (a *CascadeAgent) interrupt() {
 		left = min(len(a.tail), int(a.playUntil.Sub(now)*ttsSampleRate/time.Second))
 	}
 	rest := append([]float32(nil), a.tail[len(a.tail)-left:]...)
-	a.playUntil, a.tail, a.levels = now, nil, nil
+	var again []float32
 	if r != nil && r.line != nil {
 		r.line.fed -= left
+		played := a.tail[:len(a.tail)-left]
+		again = lastPhrase(played[max(0, len(played)-r.line.fed):]) // only from this line, not the one before
 	}
+	a.playUntil, a.tail, a.levels = now, nil, nil
 	a.stats.interrupted++
 	a.mu.Unlock()
 	if a.stretch != nil {
@@ -965,13 +1034,38 @@ func (a *CascadeAgent) interrupt() {
 	a.dsp.Reset()
 	if r != nil {
 		r.hold = true
-		r.unplayed = append(rest, r.unplayed...)
+		r.unplayed, r.again = append(rest, r.unplayed...), again
 		a.syncLine(r)
 	}
 	a.log.Info("cascade: caller interrupted (barge-in)")
 	if a.OnInterrupt != nil {
 		a.OnInterrupt()
 	}
+}
+
+// lastPhrase is the end of what was played, from its last pause on. A line that goes on after an interruption starts there
+// and not in the middle of a word. Nothing is repeated when there was no pause in the last moments.
+func lastPhrase(played []float32) []float32 {
+	const pauseFrames = 4 // 80 ms
+	n := min(len(played), int(cascadeGoBack*ttsSampleRate/time.Second)) / frameSamples
+	from := len(played) - n*frameSamples
+	level := make([]float64, n)
+	loudest := 0.0
+	for i := range level {
+		level[i] = frameLevel(played[from+i*frameSamples : from+(i+1)*frameSamples])
+		loudest = max(loudest, level[i])
+	}
+	quiet := 0
+	for i := n - 1; i >= 0; i-- {
+		if level[i] > loudest*0.05 {
+			quiet = 0
+			continue
+		}
+		if quiet++; quiet == pauseFrames { // keep the last 40 ms of the pause
+			return append([]float32(nil), played[from+(i+pauseFrames-2)*frameSamples:]...)
+		}
+	}
+	return nil
 }
 
 // stopReply ends the current reply for good. History keeps only what the caller heard.
@@ -995,6 +1089,7 @@ func (a *CascadeAgent) stopReply() {
 		r.cut = true
 	}
 	r.done = true
+	r.again = nil
 	r.cancel()
 	a.emitLine()
 }
@@ -1143,7 +1238,7 @@ func (a *CascadeAgent) runTools(r *cascadeReply) {
 			copy(r.rounds[i].results, results)
 			r.toolsBusy = false
 			if goOn && r.ctx.Err() == nil && !r.done {
-				a.think(r, a.history.messages())
+				a.think(r, a.history.messages(), "")
 				return
 			}
 			a.checkDone(r)
@@ -1339,8 +1434,8 @@ func (a *CascadeAgent) feed(r *cascadeReply, out []float32) {
 	}
 	a.playUntil = a.playUntil.Add(time.Duration(len(out)) * time.Second / ttsSampleRate)
 	a.tail = append(a.tail, out...)
-	if n := len(a.tail) - int(a.playUntil.Sub(now)*ttsSampleRate/time.Second) - frameSamples; n > 4*ttsSampleRate {
-		a.tail = append([]float32(nil), a.tail[n:]...)
+	if n := len(a.tail) - int(a.playUntil.Sub(now)*ttsSampleRate/time.Second) - frameSamples; n > 6*ttsSampleRate {
+		a.tail = append([]float32(nil), a.tail[n-3*ttsSampleRate:]...) // some of what was played: see lastPhrase
 	}
 	if r.line != nil {
 		if r.line.fed == 0 {
@@ -1460,7 +1555,7 @@ func (a *CascadeAgent) checkSilence(now time.Time) {
 	r := a.newReply()
 	r.canBeNone = true
 	a.reply = r
-	a.think(r, a.history.messages())
+	a.think(r, a.history.messages(), "")
 	a.history.addReply(r)
 	a.activate(r)
 }

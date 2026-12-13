@@ -15,6 +15,10 @@ type turnDetector struct {
 	sil           int // quiet frames in a row
 	resume        int // loud frames after the early end
 	length        int // frames since the turn started
+
+	// Set by the agent while it finds out what was said; both only delay turnEnd, by at most goOnFrames.
+	pending bool // the words aren't known yet
+	goesOn  bool // the sentence isn't finished: give the caller more time
 }
 
 type turnEvent int
@@ -34,6 +38,7 @@ const (
 	maxDipFrames    = 5     // pauses up to 100 ms inside a word don't restart the count
 	resumeFrames    = 3     // a single click after the caller stopped isn't speech
 	maxTurnFrames   = 30000 / frameMs
+	goOnFrames      = 400 / frameMs // more silence allowed inside an unfinished sentence
 	levelScaleInt16 = 32768.0
 )
 
@@ -78,10 +83,10 @@ func (d *turnDetector) push(level, agentLevel float64, agentSpeaking bool) turnE
 			d.resume--
 		}
 		if d.resume >= resumeFrames && d.length < maxTurnFrames {
-			d.earlySent, d.sil, d.resume = false, 0, 0
+			d.earlySent, d.sil, d.resume, d.pending, d.goesOn = false, 0, 0, false, false
 			return turnResume
 		}
-		if d.sil >= d.end {
+		if d.sil >= d.end+goOnFrames || (d.sil >= d.end && !d.pending && !d.goesOn) {
 			d.reset()
 			return turnEnd
 		}
@@ -102,6 +107,7 @@ func (d *turnDetector) push(level, agentLevel float64, agentSpeaking bool) turnE
 
 func (d *turnDetector) reset() {
 	d.in, d.earlySent, d.run, d.span, d.sil, d.resume, d.length = false, false, 0, 0, 0, 0, 0
+	d.pending, d.goesOn = false, false
 }
 
 // frameLevel is the RMS of a frame on the 16-bit scale.

@@ -220,3 +220,133 @@ func TestLooksMisheard(t *testing.T) {
 		t.Error("empty history")
 	}
 }
+
+func TestCallerWords(t *testing.T) {
+	for in, want := range map[string][2]bool{ // only listening, unfinished
+		"ඔව්.": {true, false}, "හරි හරි": {true, false}, "හ්ම්": {true, false}, "Ok": {true, false}, "Okay, yeah.": {true, false}, "ඔව් මිස්": {true, false},
+		"ஆமா": {true, false}, "மேடம் சரி": {true, false},
+		"මගේ": {true, true}, "ඔව් මේකේ": {true, true}, "මුලින්ම": {true, true}, "අ,": {true, true},
+		"නෑ": {false, false}, "හලෝ": {false, false}, "ගාණ": {false, false}, "සිංහල": {false, false}, "මැසේජ්": {false, false}, "එපා": {false, false}, "Stop": {false, false},
+		"හරි එහෙනම්": {false, true}, "හරි ස්තූතියි": {false, false}, "මට ගාණ කියන්න": {false, false}, "මට ගාණ කියන්න හැබැයි": {false, true},
+		"ගාණ කීයද, එතකොට": {false, true}, "මොකක්ද මේ?": {false, false}, "": {false, false}, "...": {false, false}, "ඔව් ඔව් ඔව් ඔව් ඔව් ඔව්": {false, false},
+		"I want, uh": {false, true}, "ඔව්, ඒක තමයි.": {false, false}, "WhatsApp": {false, false},
+	} {
+		if a, b := justListening(in), unfinished(in); a != want[0] || b != want[1] {
+			t.Errorf("%q → %v %v, want %v", in, a, b, want)
+		}
+	}
+	q := "ඒ ගැන පොඩි follow-up එකක් දෙන්න තමයි මම call කළේ. මේ වෙලාවේ විනාඩි දෙකක් කතා කරන්න පුළුවන්ද?"
+	for _, c := range []struct {
+		line  string
+		heard int
+		want  bool
+	}{{q, 20, false}, {q, 80, true}, {"හරි. දවසකට calls කීයක් විතර එනවද?", 15, false}, {"මම details එවන්නම්.", 10, false}, {"ඔයාට ඕනේ නම් demo එකක් දාන්නද?", 8, true}} {
+		if got := yesWouldAnswer(c.line, c.heard); got != c.want {
+			t.Errorf("%q at %d → %v", c.line, c.heard, got)
+		}
+	}
+}
+
+func TestSpokenPunctuationAndEndings(t *testing.T) {
+	for in, want := range map[string]string{
+		"මම කෝල් කළේ—කියන්නකෝ, මොකක්ද?":      "මම කෝල් කළේ, කියන්නකෝ, මොකක්ද?",
+		"ඔව් පුළුවන්; ඔයාට ඕනෙද?":            "ඔව් පුළුවන්. ඔයාට ඕනෙද?",
+		"messagesවලට සහ callsවලටත් reply":    "messages වලට සහ calls වලටත් reply",
+		"Customersලා customerට customerගෙන්": "Customers ලා customer ට customer ගෙන්",
+		"callsත් messagesත් packageත්":       "callsත් messagesත් packageත්",
+		"bookingsත් demoත්":                  "bookings වලත් demo එකත්",
+		"call එක WhatsApp එකෙන්":             "call එක WhatsApp එකෙන්",
+		"24/7 COD, follow-up එකක්":           "24/7 COD, follow-up එකක්",
+	} {
+		for _, size := range []int{1, 4, 1000} {
+			var c speechCleaner
+			var out strings.Builder
+			rs := []rune(in)
+			for i := 0; i < len(rs); i += size {
+				out.WriteString(c.Push(string(rs[i:min(len(rs), i+size)])))
+			}
+			out.WriteString(c.Flush())
+			if got := strings.Join(strings.Fields(out.String()), " "); got != want {
+				t.Errorf("%q in pieces of %d → %q, want %q", in, size, got, want)
+			}
+		}
+	}
+	if got := cleanSpeech("a — b"); got != "a b" {
+		t.Errorf("%q", got)
+	}
+}
+
+// The detector waits for the words, and a little longer in an unfinished sentence, but never more than 400 ms.
+func TestTurnDetectorGivesTime(t *testing.T) {
+	for _, set := range []func(*turnDetector){func(d *turnDetector) { d.pending = true }, func(d *turnDetector) { d.goesOn = true }} {
+		c := CascadeConfig{}
+		c.applyDefaults()
+		d := newTurnDetector(c)
+		detectorRun(d, false, 0, 2000, 400, 0, 300)
+		set(d)
+		if ev, at := detectorRun(d, false, 0, 0, 1000); len(ev) != 1 || ev[0] != turnEnd || at[0] != 700 {
+			t.Fatalf("end: %v %v", ev, at)
+		}
+		if d.pending || d.goesOn {
+			t.Fatal("not reset")
+		}
+	}
+	c := CascadeConfig{}
+	c.applyDefaults()
+	d := newTurnDetector(c)
+	detectorRun(d, false, 0, 2000, 400, 0, 300)
+	d.pending = true
+	detectorRun(d, false, 0, 0, 440)
+	d.pending = false // the words are known and complete
+	if ev, at := detectorRun(d, false, 0, 0, 100); len(ev) != 1 || at[0] != 20 {
+		t.Fatalf("end: %v %v", ev, at)
+	}
+}
+
+func TestLastPhrase(t *testing.T) {
+	tone := func(ms int, v float32) []float32 {
+		p := make([]float32, ms*16)
+		for i := range p {
+			p[i] = v * float32(1-2*(i%2))
+		}
+		return p
+	}
+	join := func(ps ...[]float32) (out []float32) {
+		for _, p := range ps {
+			out = append(out, p...)
+		}
+		return
+	}
+	if got := len(lastPhrase(join(tone(2000, .2), tone(200, .001), tone(700, .2)))) / 16; got != 740 {
+		t.Errorf("after the pause: %d ms", got)
+	}
+	if got := lastPhrase(tone(3000, .2)); got != nil {
+		t.Errorf("no pause: %d ms", len(got)/16)
+	}
+	if got := len(lastPhrase(join(tone(2000, .2), tone(300, 0)))) / 16; got > 80 {
+		t.Errorf("cut in a pause: %d ms", got)
+	}
+	if lastPhrase(nil) != nil || lastPhrase(tone(10, .2)) != nil {
+		t.Error("nothing played")
+	}
+}
+
+func TestAddressNote(t *testing.T) {
+	for in, want := range map[string]string{
+		"හෙලෝ, Good morning Sir... මම Hasini.": `called them Sir.`, "Hello ma'am, this is Hasini": `called them Ma'am.`, "හෙලෝ සර්, මම Hasini": `called them Sir.`,
+		"ආයුබෝවන් මැඩම්": `called them Ma'am.`, "Hello Sir/Madam": "", "Hello, how can I help?": "", "අපේ සර්විස් එක": "", "Siri here": "", "": "",
+	} {
+		if got := addressNote(in); (got == "") != (want == "") || !strings.Contains(got, want) {
+			t.Errorf("%q → %q", in, got)
+		}
+	}
+}
+
+func TestMissedCue(t *testing.T) {
+	if missedCue("") != "" || missedCue("හරිද?") != "" {
+		t.Error("nothing worth saying")
+	}
+	if got := missedCue(strings.Repeat("අ", 1000)); !strings.Contains(got, "did not hear") || runeCount(got) > 900 {
+		t.Errorf("%d", runeCount(got))
+	}
+}
