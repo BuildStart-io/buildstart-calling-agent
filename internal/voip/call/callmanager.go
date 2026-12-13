@@ -41,6 +41,8 @@ type CallManager struct {
 	encodeBufPos int
 
 	playQueue   []float32
+	duckTo      float32 // playback level asked for with Duck (0 = never used: audio is sent as it is)
+	duckNow     float32
 	playTrigger chan struct{}
 	wasSilent   bool
 	wasPlaying  bool

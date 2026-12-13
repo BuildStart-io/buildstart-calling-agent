@@ -324,6 +324,7 @@ func (s *Session) createCall(callID, peerNum, direction string, preloaded *Agent
 				ea := agent.NewCascadeAgent(o, s.log.With("call_id", callID))
 				ea.OnToolCall = onToolCall
 				ea.SetAudioCallbacks(feed, onInterrupt, onTranscript)
+				ea.OnDuck = func(on bool) { ac.cm.Duck(agent.DuckLevel(on)) }
 				ea.Fallback = func(midCall bool, transcript string) agent.VoiceAgent {
 					s.mgr.broker.recordCallEvent(callID, "voice_fallback", "The local voice is unavailable; continuing with the Gemini voice", fmt.Sprintf("mid_call=%v", midCall))
 					if midCall {

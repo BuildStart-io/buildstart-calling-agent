@@ -115,9 +115,10 @@ func clamp(v float32) float32 {
 // Playout buffers agent speech (8 kHz) and hands out fixed 20 ms frames for RTP.
 // Gemini delivers audio in bursts faster than real time; RTP must go out every 20 ms.
 type Playout struct {
-	mu  sync.Mutex
-	buf []float32
-	max int
+	duckTo, duckNow float32 // see Duck
+	mu              sync.Mutex
+	buf             []float32
+	max             int
 }
 
 // NewPlayout keeps at most maxSeconds of audio; older audio is dropped if the agent outruns the line.
@@ -139,12 +140,29 @@ func (p *Playout) Flush() {
 	p.mu.Unlock()
 }
 
+// Duck plays the speech softer (level below 1) or at full level again (1), changing over one frame. Never used: unchanged.
+func (p *Playout) Duck(level float32) {
+	p.mu.Lock()
+	if p.duckTo == 0 {
+		p.duckNow = 1
+	}
+	p.duckTo = level
+	p.mu.Unlock()
+}
+
 // Frame returns the next n samples, padded with silence when the buffer runs short.
 func (p *Playout) Frame(n int) []float32 {
 	out := make([]float32, n)
 	p.mu.Lock()
 	k := copy(out, p.buf)
 	p.buf = append(p.buf[:0], p.buf[k:]...)
+	if p.duckTo != 0 && k > 0 && (p.duckTo != 1 || p.duckNow != 1) {
+		step := (p.duckTo - p.duckNow) / float32(n)
+		for i := range out[:k] {
+			out[i] *= p.duckNow + step*float32(i+1)
+		}
+		p.duckNow = p.duckTo
+	}
 	p.mu.Unlock()
 	return out
 }

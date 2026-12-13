@@ -300,6 +300,20 @@ func (c *testCall) answer() {
 
 func (c *testCall) talk(ms int)  { c.audio(ms, 0.1) }
 func (c *testCall) quiet(ms int) { c.audio(ms, 0) }
+
+// voice is a sound with the pitch of a human voice (160 Hz); talk is a loud sound without one.
+func (c *testCall) voice(ms int) {
+	pcm := make([]float32, frameSamples)
+	start := time.Now()
+	for k := 0; k < ms/frameMs; k++ {
+		for i := range pcm {
+			pcm[i] = 0.3 * float32((k*frameSamples+i)%100-50) / 50
+		}
+		c.a.FeedCallerAudio(append([]float32(nil), pcm...))
+		time.Sleep(time.Until(start.Add(time.Duration(k+1) * frameMs * time.Millisecond)))
+	}
+}
+
 func (c *testCall) audio(ms int, level float32) {
 	pcm := make([]float32, frameSamples)
 	for i := range pcm {
@@ -520,7 +534,7 @@ func TestCascadeBargeIn(t *testing.T) {
 	if _, i, _ := c.rec.get(); i != 0 {
 		t.Fatal("a 200 ms sound must not interrupt")
 	}
-	c.talk(500)
+	c.voice(700)
 	if _, i, _ := c.rec.get(); i != 1 {
 		t.Fatalf("interrupts = %d", i)
 	}
@@ -537,12 +551,33 @@ func TestCascadeBargeIn(t *testing.T) {
 	}
 }
 
-// A noise stops the agent, but has no words: she goes on with exactly the rest of her sentence.
-func TestCascadeFalseInterruption(t *testing.T) {
+// duckLog records when her voice is made softer (true) and loud again (false).
+type duckLog struct {
+	mu  sync.Mutex
+	log []bool
+}
+
+func (d *duckLog) set(on bool) { d.mu.Lock(); d.log = append(d.log, on); d.mu.Unlock() }
+func (d *duckLog) String() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return fmt.Sprint(d.log)
+}
+
+// longReply is a call in which she has been explaining something for a second, with what was sent so far.
+func longReply(t *testing.T, second string) (*testCall, *duckLog, int) {
+	t.Helper()
 	f := newFakeChain(t)
-	f.live = func(turn, _ int) (string, bool) { return []string{"මොනවද?", ""}[min(turn, 1)], false }
-	f.brain = func(int, map[string]any) fakeAnswer { return fakeAnswer{words: wordsOf(longAnswer)} }
+	f.live = func(turn, _ int) (string, bool) { return []string{"මොනවද?", second}[min(turn, 1)], false }
+	f.brain = func(n int, _ map[string]any) fakeAnswer {
+		if n == 0 {
+			return fakeAnswer{words: wordsOf(longAnswer)}
+		}
+		return fakeAnswer{words: []string{"හරි සර්."}}
+	}
 	c := newTestCall(t, f, nil)
+	d := &duckLog{}
+	c.a.OnDuck = d.set
 	c.answer()
 	before, _, _ := c.rec.get()
 	c.talk(400)
@@ -550,17 +585,73 @@ func TestCascadeFalseInterruption(t *testing.T) {
 	total := runeCount(longAnswer) * fakeSamplesPerRune
 	eventually(t, "whole reply made", func() bool { n, _, _ := c.rec.get(); return n == before+total })
 	c.quiet(1000)
-	c.talk(400)
-	c.quiet(1000)
-	eventually(t, "going on", func() bool { n, _, _ := c.rec.get(); return n > before+total })
-	n, i, _ := c.rec.get()
-	// about 1 + 0.7 s + 0.3 s were played before the stop; the rest is sent again
-	again := n - before - total
-	if i != 1 || again > total-16000 || again < total-5*16000 {
-		t.Fatalf("interrupts = %d, sent again = %.1f s of %.1f s", i, float64(again)/16000, float64(total)/16000)
+	return c, d, before + total
+}
+
+// A noise doesn't stop her: she is softer while it is checked, and nothing is cut or said twice.
+func TestCascadeNoiseDoesNotStopHer(t *testing.T) {
+	c, d, sent := longReply(t, "")
+	c.talk(800)
+	if d.String() != "[true]" {
+		t.Fatalf("softer = %v", d)
 	}
-	if r, _, _ := f.count(); r != 1 || c.a.VoiceStats()["resumed"] != 1 {
-		t.Fatalf("no new answer should be needed (requests = %d)", r)
+	c.quiet(1200)
+	eventually(t, "full volume", func() bool { return d.String() == "[true false]" })
+	n, i, _ := c.rec.get()
+	if st := c.a.VoiceStats(); i != 0 || n != sent || st["kept_talking"] != 1 || st["resumed"] != 0 || st["noise_ignored"] != 1 {
+		t.Fatalf("interrupts = %d, sent %d of %d, stats = %v", i, n, sent, st)
+	}
+	if r, _, _ := c.f.count(); r != 1 {
+		t.Fatalf("requests = %d", r)
+	}
+}
+
+// A voice over hers stops her before the caller has finished. If it had no words after all, she goes on from the start of a phrase.
+func TestCascadeVoiceStopsHer(t *testing.T) {
+	c, d, sent := longReply(t, "")
+	c.voice(400)
+	if _, i, _ := c.rec.get(); i != 0 {
+		t.Fatal("stopped too early")
+	}
+	c.voice(400)
+	if _, i, _ := c.rec.get(); i != 1 || d.String() != "[true false]" {
+		t.Fatalf("interrupts = %d, softer = %v", i, d)
+	}
+	c.quiet(1200)
+	eventually(t, "going on", func() bool { n, _, _ := c.rec.get(); return n > sent })
+	if st := c.a.VoiceStats(); st["resumed"] != 1 || st["kept_talking"] != 0 {
+		t.Fatalf("stats = %v", st)
+	}
+}
+
+// Any other sound stops her only when it goes on for long.
+func TestCascadeLongSoundStopsHer(t *testing.T) {
+	c, _, _ := longReply(t, "")
+	c.talk(1000)
+	if _, i, _ := c.rec.get(); i != 0 {
+		t.Fatal("stopped too early")
+	}
+	c.talk(500)
+	if _, i, _ := c.rec.get(); i != 1 {
+		t.Fatalf("interrupts = %d", i)
+	}
+}
+
+// Short words stop her at the first pause, as soon as they are recognised.
+func TestCascadeWordsStopHer(t *testing.T) {
+	c, d, _ := longReply(t, "ගාණ කීයද?")
+	c.talk(400)
+	if _, i, _ := c.rec.get(); i != 0 {
+		t.Fatal("stopped before it was known to be words")
+	}
+	c.quiet(450)
+	if _, i, _ := c.rec.get(); i != 1 || d.String() != "[true false]" {
+		t.Fatalf("interrupts = %d, softer = %v", i, d)
+	}
+	c.quiet(500)
+	eventually(t, "answer", func() bool { return len(c.lines()) >= 4 })
+	if got := c.lines(); !strings.HasSuffix(got[2], " …") || got[3] != "user: ගාණ කීයද?" {
+		t.Fatalf("call log = %v", got)
 	}
 }
 
@@ -691,7 +782,7 @@ func TestCascadeGreetingCachedAndInterrupted(t *testing.T) {
 	if runeCount(f.said()) != chars {
 		t.Fatal("the second call paid for the greeting again")
 	}
-	c.talk(500)
+	c.voice(700)
 	if _, i, _ := c.rec.get(); i != 1 {
 		t.Fatal("the greeting can be interrupted")
 	}
@@ -1105,7 +1196,7 @@ func TestCascadeMisheardAnswerKeepsTheCall(t *testing.T) {
 	}
 }
 
-// "ඔව්" while she explains something: she only pauses, then goes on with her sentence. Nothing is answered or lost.
+// "ඔව්" while she explains something: she goes on with her sentence. Nothing is answered or lost.
 func TestCascadeListeningCallerDoesNotStopHer(t *testing.T) {
 	f := newFakeChain(t)
 	f.live = func(turn, _ int) (string, bool) {
@@ -1128,7 +1219,7 @@ func TestCascadeListeningCallerDoesNotStopHer(t *testing.T) {
 		c.quiet(800)
 		c.talk(400)
 		c.quiet(1000)
-		if st := c.a.VoiceStats(); st["resumed"] != k || st["listening"] != k || st["caller_turns"] != 1 {
+		if st := c.a.VoiceStats(); st["resumed"] != 0 || st["interrupted"] != 0 || st["kept_talking"] != k || st["listening"] != k || st["caller_turns"] != 1 {
 			t.Fatalf("after %d: stats = %v", k, st)
 		}
 	}
@@ -1208,7 +1299,7 @@ func TestCascadeGoesBackOnlyInItsOwnLine(t *testing.T) {
 	for _, c := range []struct {
 		this  []float32
 		again int // ms
-	}{{tone(400, .2), 0}, {append(tone(300, .2), append(tone(200, 0), tone(400, .2)...)...), 440}} {
+	}{{tone(400, .2), 400}, {append(tone(300, .2), append(tone(200, 0), tone(400, .2)...)...), 440}} {
 		r := a.newReply()
 		r.line = &spokenLine{text: "y", fed: len(c.this)}
 		a.reply, a.tail, a.playUntil = r, append(append([]float32(nil), before...), c.this...), time.Now().Add(-time.Millisecond)
@@ -1216,5 +1307,42 @@ func TestCascadeGoesBackOnlyInItsOwnLine(t *testing.T) {
 		if got := len(r.again) / 16; got != c.again {
 			t.Errorf("again = %d ms, want %d", got, c.again)
 		}
+	}
+}
+
+// The live ears hear no words and the backup can't be asked (its daily limit is used up): a noise over her voice is still only
+// a noise, but a clear voice was the caller, who is asked to say it again.
+func TestCascadeNoiseWithoutABackup(t *testing.T) {
+	c, d, sent := longReply(t, "")
+	c.f.mu.Lock()
+	c.f.clip = func(int) (int, string) { return 429, "" }
+	c.f.mu.Unlock()
+	c.talk(400)
+	eventually(t, "full volume", func() bool { c.quiet(100); return d.String() == "[true false]" })
+	if n, i, _ := c.rec.get(); i != 0 || n != sent || c.a.VoiceStats()["stt_unheard"] != 0 {
+		t.Fatalf("interrupts = %d, sent %d of %d, stats = %v", i, n, sent, c.a.VoiceStats())
+	}
+	c.voice(800)
+	eventually(t, "question to repeat", func() bool { c.quiet(100); r, _, _ := c.f.count(); return r == 2 })
+	if _, i, _ := c.rec.get(); i != 1 || c.a.VoiceStats()["stt_unheard"] != 1 {
+		t.Fatalf("interrupts = %d, stats = %v", i, c.a.VoiceStats())
+	}
+}
+
+// A second noise begins just as she has finished a part, so the next part waits. It must be said once both were only noise.
+func TestCascadeWaitingPartIsNotForgotten(t *testing.T) {
+	a := NewCascadeAgent(CascadeOptions{Config: CascadeConfig{VoiceID: "v"}, Greeting: "x"}, nil)
+	a.Close()
+	r := a.newReply()
+	r.active, r.hold, r.thinking, r.line = true, true, true, &spokenLine{text: "y"}
+	r.unplayed = make([]float32, 8000)
+	a.reply, a.unsure = r, true
+	a.turn = &callerTurn{}
+	if a.keepTalking(); !r.hold || !a.unsure {
+		t.Fatal("a sound that is still going on decides")
+	}
+	a.turn = nil
+	if a.keepTalking(); r.hold || a.unsure || len(r.unplayed) != 0 {
+		t.Fatalf("hold = %v, unsure = %v, still waiting = %d", r.hold, a.unsure, len(r.unplayed))
 	}
 }

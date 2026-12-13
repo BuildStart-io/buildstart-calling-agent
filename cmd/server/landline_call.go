@@ -542,6 +542,9 @@ func (ls *landlineService) runCall(c *landlineCall, sc *sip.Call, peer *rtc.Peer
 		downMu.Unlock()
 		play.Push(out)
 	}, play.Flush, c.addTranscript)
+	if ea, ok := gl.(*agent.CascadeAgent); ok {
+		ea.OnDuck = func(on bool) { play.Duck(agent.DuckLevel(on)) }
+	}
 
 	// RTP → noise gate → echo guard → 16 kHz → Gemini. The recording keeps the raw line audio.
 	var up, upRec audio.Upsampler

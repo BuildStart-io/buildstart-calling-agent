@@ -44,3 +44,11 @@ func CallVoiceStats(v VoiceAgent) map[string]any {
 	}
 	return nil
 }
+
+// DuckLevel is how loud the agent's voice is played: softer while it isn't clear yet whether the caller is talking.
+func DuckLevel(on bool) float32 {
+	if on {
+		return 0.55
+	}
+	return 1
+}

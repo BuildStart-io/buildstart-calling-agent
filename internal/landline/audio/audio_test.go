@@ -72,3 +72,27 @@ func TestFloatInt16(t *testing.T) {
 		}
 	}
 }
+
+func TestPlayoutDuck(t *testing.T) {
+	ones := make([]float32, 800)
+	for i := range ones {
+		ones[i] = 1
+	}
+	p := NewPlayout(1)
+	p.Push(ones)
+	if f := p.Frame(160); f[0] != 1 || f[159] != 1 {
+		t.Fatal("never used: unchanged")
+	}
+	p.Duck(0.5)
+	if f := p.Frame(160); f[0] < 0.99 || f[159] > 0.501 {
+		t.Fatalf("going down: %v … %v", f[0], f[159])
+	}
+	if f := p.Frame(160); f[0] != 0.5 || f[159] != 0.5 {
+		t.Fatal("softer")
+	}
+	p.Duck(1)
+	p.Frame(160)
+	if f := p.Frame(160); f[0] != 1 || f[159] != 1 {
+		t.Fatal("loud again")
+	}
+}

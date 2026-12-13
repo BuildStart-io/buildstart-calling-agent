@@ -186,6 +186,9 @@ func hear(ctx context.Context, e *ear, audio []float32, c sttConfig) heard {
 				return done("", "live", backupErr)
 			}
 		case <-grace:
+			if backupErr != nil {
+				backupErr = fmt.Errorf("%w: %w", errNothingHeard, backupErr)
+			}
 			return done("", "backup", backupErr)
 		case <-ctx.Done():
 			return done("", "live", ctx.Err())
@@ -206,6 +209,9 @@ func (e *ear) collect(text string) string {
 }
 
 var errTranscriberBusy = errors.New("transcriber busy")
+
+// errNothingHeard: the live model is connected and gave no text, and the backup couldn't be asked.
+var errNothingHeard = errors.New("no words heard")
 
 // transcribeClip sends the whole turn to the clip model. Google sometimes answers "high demand"; asking again straight away
 // recovered every clip in the tests.

@@ -325,8 +325,17 @@ func TestLastPhrase(t *testing.T) {
 	if got := len(lastPhrase(join(tone(2000, .2), tone(200, .001), tone(700, .2)))) / 16; got != 740 {
 		t.Errorf("after the pause: %d ms", got)
 	}
-	if got := lastPhrase(tone(3000, .2)); got != nil {
-		t.Errorf("no pause: %d ms", len(got)/16)
+	if got := len(lastPhrase(join(tone(2000, .2), tone(200, .001), tone(700, .2), tone(100, 0), tone(500, .2)))) / 16; got != 1340 {
+		t.Errorf("a gap between two words is not the start of a phrase: %d ms", got)
+	}
+	if got := len(lastPhrase(tone(3000, .2))) / 16; got != 3000 {
+		t.Errorf("no pause since the line began: %d ms", got)
+	}
+	if got := len(lastPhrase(join(tone(5000, .2), tone(100, 0), tone(500, .2)))) / 16; got != 540 {
+		t.Errorf("the line began long ago: %d ms", got)
+	}
+	if got := lastPhrase(tone(6000, .2)); got != nil {
+		t.Errorf("nowhere to start: %d ms", len(got)/16)
 	}
 	if got := len(lastPhrase(join(tone(2000, .2), tone(300, 0)))) / 16; got > 80 {
 		t.Errorf("cut in a pause: %d ms", got)

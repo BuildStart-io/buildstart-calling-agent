@@ -39,6 +39,28 @@ func (m *CallManager) FlushCapturedPCM() {
 	m.lastPlayingAt = time.Time{}
 }
 
+// Duck plays the agent softer (level below 1) or at full level again (1). The level changes over one frame, so there is no
+// click. Calls that never use it send their audio unchanged.
+func (m *CallManager) Duck(level float32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.duckTo == 0 {
+		m.duckNow = 1
+	}
+	m.duckTo = level
+}
+
+func (m *CallManager) duckLocked(frame []float32) {
+	if m.duckTo == 0 || (m.duckTo == 1 && m.duckNow == 1) {
+		return
+	}
+	step := (m.duckTo - m.duckNow) / float32(len(frame))
+	for i := range frame {
+		frame[i] *= m.duckNow + step*float32(i+1)
+	}
+	m.duckNow = m.duckTo
+}
+
 // IsPlayingAudio returns true if the call is actively transmitting agent speech to the peer,
 // or has finished transmitting within a 350ms cooldown window to absorb room and phone speaker acoustic echo.
 func (m *CallManager) IsPlayingAudio() bool {
@@ -130,6 +152,7 @@ func (m *CallManager) dispatchAudioFrameLocked(frame, silence []float32, frameSi
 			m.lastPlayingAt = time.Now()
 			copy(frame, m.playQueue[:frameSize])
 			m.playQueue = m.playQueue[frameSize:]
+			m.duckLocked(frame)
 			m.wasSilent = false
 			if opus, err := m.codec.Encode(frame); err == nil {
 				m.sendOpusFrameLocked(opus)
@@ -149,6 +172,7 @@ func (m *CallManager) dispatchAudioFrameLocked(frame, silence []float32, frameSi
 		m.lastPlayingAt = time.Now()
 		copy(frame, m.playQueue[:frameSize])
 		m.playQueue = m.playQueue[frameSize:]
+		m.duckLocked(frame)
 		m.wasSilent = false
 		if opus, err := m.codec.Encode(frame); err == nil {
 			m.sendOpusFrameLocked(opus)
@@ -162,6 +186,7 @@ func (m *CallManager) dispatchAudioFrameLocked(frame, silence []float32, frameSi
 			for i := n; i < frameSize; i++ {
 				frame[i] = 0
 			}
+			m.duckLocked(frame)
 			m.playQueue = nil
 			m.wasPlaying = false
 			m.wasSilent = true
