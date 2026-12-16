@@ -27,6 +27,28 @@ const (
 	llmProviderPreference = "latency"
 )
 
+// llmProviderOrder: models whose fastest provider we measured ourselves. OpenRouter tries these
+// providers first, in this order, and only goes to others when they fail. "latency" sorting follows
+// OpenRouter's own figures, which sent many Terra replies to slower providers (on 16 Dec: Google
+// 1.8 s, Azure 2.0 s, OpenAI 2.5 s from the end of the caller's words to her first word).
+// Other models keep the fastest-first sorting.
+var llmProviderOrder = map[string][]string{
+	"openai/gpt-6.1-terra": {"google-vertex/global", "azure", "openai"},
+}
+
+// providerPrefs: OpenRouter's provider settings for one request. Only providers that don't keep or
+// train on the conversation.
+func providerPrefs(model string) map[string]any {
+	p := map[string]any{"data_collection": "deny"}
+	if order, ok := llmProviderOrder[model]; ok {
+		p["order"] = order
+		p["allow_fallbacks"] = true
+	} else {
+		p["sort"] = llmProviderPreference // the fastest first
+	}
+	return p
+}
+
 type llmConfig struct {
 	apiKey, model, spare, effort string
 	tools                        []map[string]any
@@ -224,8 +246,7 @@ func thinkOnce(parent context.Context, c llmConfig, model string, messages []map
 		"model": model, "messages": messages, "stream": true, "max_tokens": llmMaxTokens,
 		"usage":     map[string]any{"include": true},
 		"reasoning": map[string]any{"effort": c.effort},
-		// Only providers that don't keep or train on the conversation; the fastest of them first.
-		"provider": map[string]any{"data_collection": "deny", "sort": llmProviderPreference},
+		"provider":  providerPrefs(model),
 	}
 	if len(c.tools) > 0 {
 		payload["tools"] = c.tools

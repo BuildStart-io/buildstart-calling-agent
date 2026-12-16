@@ -392,7 +392,7 @@ func TestCascadeNormalTurn(t *testing.T) {
 	defer f.mu.Unlock()
 	req := f.requests[0]
 	prov := req["provider"].(map[string]any)
-	if req["model"] != "openai/gpt-6-luna" || prov["data_collection"] != "deny" || req["reasoning"].(map[string]any)["effort"] != "none" || len(req["tools"].([]any)) != 1 {
+	if req["model"] != "openai/gpt-6-luna" || prov["data_collection"] != "deny" || prov["sort"] != "latency" || prov["order"] != nil || req["reasoning"].(map[string]any)["effort"] != "none" || len(req["tools"].([]any)) != 1 {
 		t.Fatalf("request = %v", req)
 	}
 	set := f.setups[0]["setup"].(map[string]any)
