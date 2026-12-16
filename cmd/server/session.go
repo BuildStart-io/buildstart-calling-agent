@@ -850,7 +850,20 @@ func (s *Session) handleEvent(rawEvt any) {
 		}
 		s.setAuth(AuthSnapshot{State: "open", Paired: true})
 	case *events.LoggedOut:
+		s.logLoggedOut(evt)
 		s.setAuth(AuthSnapshot{State: "logged_out", Paired: false})
+	case *events.StreamReplaced:
+		s.log.Warn("whatsapp: connection replaced by another login with the same session", "business_id", s.businessID, "jid", s.info().JID)
+	case *events.TemporaryBan:
+		s.log.Warn("whatsapp: number temporarily banned", "business_id", s.businessID, "jid", s.info().JID, "code", int(evt.Code), "reason", evt.Code.String(), "expires_in", evt.Expire.String())
+	case *events.ConnectFailure:
+		s.log.Warn("whatsapp: connect failed", "business_id", s.businessID, "jid", s.info().JID, "code", int(evt.Reason), "reason", evt.Reason.String(), "message", evt.Message)
+	case *events.ClientOutdated:
+		s.log.Warn("whatsapp: client version rejected as outdated", "business_id", s.businessID, "jid", s.info().JID)
+	case *events.StreamError:
+		s.log.Warn("whatsapp: stream error", "business_id", s.businessID, "jid", s.info().JID, "code", evt.Code)
+	case *events.Disconnected:
+		s.log.Info("whatsapp: disconnected, reconnecting", "business_id", s.businessID, "jid", s.info().JID)
 	case *events.OfflineSyncPreview:
 		s.inOfflineSync.Store(true)
 		s.offlineMu.Lock()
@@ -1089,12 +1102,34 @@ func (s *Session) startPairing(ctx context.Context) error {
 	return nil
 }
 
+// logLoggedOut records why WhatsApp logged this number out. Without it a logout leaves no trace in the logs.
+func (s *Session) logLoggedOut(evt *events.LoggedOut) {
+	source := "stream error" // WhatsApp ended the live connection, e.g. the device was removed in the phone's Linked devices
+	if evt.OnConnect {
+		source = "refused at connect"
+	}
+	args := []any{"business_id", s.businessID, "jid", s.info().JID, "source", source}
+	if evt.OnConnect {
+		args = append(args, "code", int(evt.Reason), "reason", evt.Reason.String())
+	}
+	s.log.Warn("whatsapp: number logged out", args...)
+}
+
 func (s *Session) setAuth(a AuthSnapshot) {
 	s.mu.Lock()
 	prevState := s.auth.State
 	prevPaired := s.auth.Paired
 	s.auth = a
 	s.mu.Unlock()
+
+	// Every change of the WhatsApp login state, whatever caused it (QR timeout, owner disconnect, logout by WhatsApp).
+	if (a.State != prevState || a.Paired != prevPaired) && s.log != nil {
+		level := slog.LevelInfo
+		if a.State == "logged_out" {
+			level = slog.LevelWarn
+		}
+		s.log.Log(context.Background(), level, "whatsapp: session state changed", "business_id", s.businessID, "from", prevState, "to", a.State, "paired", a.Paired)
+	}
 
 	s.mgr.broker.emitAuthState(s.platform, s.id, s.businessID, a)
 	s.mgr.broker.emitSessionListForPlatform(s.mgr.infosForPlatform(s.platform, ""))
