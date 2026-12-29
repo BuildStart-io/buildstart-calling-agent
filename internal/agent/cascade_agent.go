@@ -75,8 +75,12 @@ type CascadeAgent struct {
 	unsure    bool // there is a sound over her voice, and she goes on (softer) until it is known to be the caller talking
 	lastFeed  time.Time
 
+	fillerChance int      // percent; see filler.go
+	fillersUsed  []string // the last few
+
 	mu        sync.Mutex
 	playUntil time.Time
+	fillerEnd time.Time // until then a filler sound plays, not the reply
 	tail      []float32 // end of what was sent to the caller; its last part may not have been played yet
 	levels    []outLevel
 	line      *spokenLine
@@ -159,6 +163,7 @@ type spokenLine struct {
 
 type cascadeStats struct {
 	turns, interrupted, noise, thrownAway, backupUsed, unheard, resumed, listening, keptOn int
+	fillers                                                                                int
 	replies, ttsChars                                                                      int
 	sttSeconds, sttBackupSeconds                                                           float64
 	usage                                                                                  llmUsage
@@ -227,6 +232,7 @@ type cascadeReply struct {
 	source                         string
 	startedAt, firstWord, firstPCM time.Time
 	delayLogged                    bool
+	fillers                        []string // sounds that fit before this answer
 }
 
 func NewCascadeAgent(o CascadeOptions, log *slog.Logger) *CascadeAgent {
@@ -257,6 +263,7 @@ func NewCascadeAgent(o CascadeOptions, log *slog.Logger) *CascadeAgent {
 			stability: c.Stability, similarity: c.Similarity, base: o.ElevenLabsBase},
 		wake: make(chan struct{}, 1), audioInCh: make(chan []float32, 200),
 		det: newTurnDetector(c), lang: c.Lang, dsp: media.NewVoiceMasteringEngine(ttsSampleRate),
+		fillerChance: fillerChance(c.VoiceID),
 	}
 	if c.Speed > 1 {
 		a.stretch = newTimeStretcher(c.Speed)
@@ -417,7 +424,7 @@ func (a *CascadeAgent) VoiceStats() map[string]any {
 	usd := func(v float64) float64 { return math.Round(v*1e5) / 1e5 }
 	out := map[string]any{
 		"provider": "gemini-stt+luna+elevenlabs-tts", "llm": a.cfg.LLM, "stt": a.cfg.STTModel, "tts": a.cfg.TTSModel,
-		"agent_turns": s.replies, "caller_turns": s.turns, "interrupted": s.interrupted, "resumed": s.resumed, "listening": s.listening, "kept_talking": s.keptOn, "noise_ignored": s.noise,
+		"agent_turns": s.replies, "caller_turns": s.turns, "interrupted": s.interrupted, "resumed": s.resumed, "listening": s.listening, "kept_talking": s.keptOn, "noise_ignored": s.noise, "fillers": s.fillers,
 		"early_answers_dropped": s.thrownAway, "stt_backup_used": s.backupUsed, "stt_unheard": s.unheard,
 		"tts_chars": s.ttsChars, "stt_seconds": math.Round(s.sttSeconds), "llm_prompt_tokens": s.usage.prompt, "llm_output_tokens": s.usage.output,
 		"llm_cached_pct": cached, "reply_ms_p50": pick(.5), "reply_ms_p90": pick(.9),
@@ -558,6 +565,7 @@ func (a *CascadeAgent) onTick(now time.Time) {
 		a.feedRest()
 	}
 	a.refillSpares(now)
+	a.fillSilence(now)
 	a.checkSilence(now)
 	if r := a.reply; r != nil && r.done && !r.hold && !a.playing() {
 		a.emitLine()
@@ -652,6 +660,9 @@ func (a *CascadeAgent) startTurn(now time.Time, overAgent bool) {
 	}
 	a.turn = t
 	a.nudges, a.waits, a.quietFrom = 0, 0, time.Time{}
+	if a.stopFiller(now) {
+		overAgent = false
+	}
 	t.overHer = overAgent || a.unsure || (a.reply != nil && a.reply.hold && len(a.reply.unplayed) > 0)
 	if overAgent {
 		a.listenOver(t)
@@ -951,6 +962,7 @@ func (a *CascadeAgent) settle(at *attempt) {
 	} else {
 		a.history.add("user", h.text)
 		a.transcript("user", h.text, time.Now())
+		r.fillers = fillersFor(h.text)
 	}
 	a.reply = r
 	a.history.addReply(r)
@@ -1118,8 +1130,12 @@ func (a *CascadeAgent) interrupt() {
 	now := time.Now()
 	a.mu.Lock()
 	left := 0
-	if a.playUntil.After(now) {
-		left = min(len(a.tail), int(a.playUntil.Sub(now)*ttsSampleRate/time.Second))
+	from := now
+	if a.fillerEnd.After(now) { // the reply only starts after it
+		from = a.fillerEnd
+	}
+	if a.playUntil.After(from) {
+		left = min(len(a.tail), int(a.playUntil.Sub(from)*ttsSampleRate/time.Second))
 	}
 	rest := append([]float32(nil), a.tail[len(a.tail)-left:]...)
 	var again []float32
@@ -1128,7 +1144,7 @@ func (a *CascadeAgent) interrupt() {
 		played := a.tail[:len(a.tail)-left]
 		again = lastPhrase(played[max(0, len(played)-r.line.fed):]) // only from this line, not the one before
 	}
-	a.playUntil, a.tail, a.levels = now, nil, nil
+	a.playUntil, a.fillerEnd, a.tail, a.levels = now, time.Time{}, nil, nil
 	a.stats.interrupted++
 	a.mu.Unlock()
 	rest = append(rest, a.stillInside()...)
