@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"wacalls/internal/agent"
+	"wacalls/internal/ambience"
 	"wacalls/internal/voip/call"
 	"wacalls/internal/voip/core"
 	"wacalls/internal/voip/signaling"
@@ -325,6 +326,11 @@ func (s *Session) createCall(callID, peerNum, direction string, preloaded *Agent
 				ea.OnToolCall = onToolCall
 				ea.SetAudioCallbacks(feed, onInterrupt, onTranscript)
 				ea.OnDuck = func(on bool) { ac.cm.Duck(agent.DuckLevel(on)) }
+				if ea.OfficeSound() {
+					bed := ambience.New(16000)
+					ac.cm.SetAmbience(bed)
+					s.log.Info("office sound", "call_id", callID, "sound", bed.Name)
+				}
 				ea.Fallback = func(midCall bool, transcript string) agent.VoiceAgent {
 					s.mgr.broker.recordCallEvent(callID, "voice_fallback", "The local voice is unavailable; continuing with the Gemini voice", fmt.Sprintf("mid_call=%v", midCall))
 					if midCall {

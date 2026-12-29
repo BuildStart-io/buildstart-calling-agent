@@ -21,6 +21,7 @@ import (
 	"github.com/minio/minio-go/v7"
 
 	"wacalls/internal/agent"
+	"wacalls/internal/ambience"
 	"wacalls/internal/landline/audio"
 	"wacalls/internal/landline/manager"
 	"wacalls/internal/landline/pool"
@@ -523,6 +524,19 @@ func (ls *landlineService) invokeTool(ctx context.Context, c *landlineCall, invo
 	return map[string]any{"output": parsed.Result}, nil
 }
 
+// lineFrame is the next 20 ms for the phone line. The echo guard hears only the agent's voice: with the office sound in it, it
+// would think she never stops talking and mute quiet callers.
+func lineFrame(play *audio.Playout, echo *audio.EchoGuard, office *ambience.Bed) []int16 {
+	pcm := play.Frame(rtc.FrameSamples)
+	f := audio.FloatToInt16(nil, pcm)
+	echo.Far(f)
+	if office != nil {
+		office.Mix(pcm)
+		f = audio.FloatToInt16(f[:0], pcm)
+	}
+	return f
+}
+
 // runCall wires audio between the line and Gemini, establishes the call, supervises it and reports the result.
 func (ls *landlineService) runCall(c *landlineCall, sc *sip.Call, peer *rtc.Peer, gl agent.VoiceAgent, maxSec int, establish func() error) {
 	if c.direction == "inbound" {
@@ -542,8 +556,13 @@ func (ls *landlineService) runCall(c *landlineCall, sc *sip.Call, peer *rtc.Peer
 		downMu.Unlock()
 		play.Push(out)
 	}, play.Flush, c.addTranscript)
+	var office *ambience.Bed
 	if ea, ok := gl.(*agent.CascadeAgent); ok {
 		ea.OnDuck = func(on bool) { play.Duck(agent.DuckLevel(on)) }
+		if ea.OfficeSound() {
+			office = ambience.New(8000)
+			c.log.Info("office sound", "sound", office.Name)
+		}
 	}
 
 	// RTP → noise gate → echo guard → 16 kHz → Gemini. The recording keeps the raw line audio.
@@ -562,11 +581,7 @@ func (ls *landlineService) runCall(c *landlineCall, sc *sip.Call, peer *rtc.Peer
 		}
 		gl.FeedCallerAudio(up.Process(nil, audio.Int16ToFloat(nil, pcm)))
 	})
-	src := func() []int16 {
-		f := audio.FloatToInt16(nil, play.Frame(rtc.FrameSamples))
-		echo.Far(f)
-		return f
-	}
+	src := func() []int16 { return lineFrame(play, &echo, office) }
 	failed := make(chan string, 1)
 	peer.OnFailed = func(reason string) {
 		select {

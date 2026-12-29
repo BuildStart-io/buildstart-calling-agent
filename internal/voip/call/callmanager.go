@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+	"wacalls/internal/ambience"
 	"wacalls/internal/voip/core"
 	"wacalls/internal/voip/media"
 	"wacalls/internal/voip/signaling"
@@ -43,6 +44,8 @@ type CallManager struct {
 	playQueue   []float32
 	duckTo      float32 // playback level asked for with Duck (0 = never used: audio is sent as it is)
 	duckNow     float32
+	ambience    *ambience.Bed // see SetAmbience
+	mixed       []float32
 	playTrigger chan struct{}
 	wasSilent   bool
 	wasPlaying  bool

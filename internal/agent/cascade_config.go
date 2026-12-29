@@ -33,6 +33,8 @@ type CascadeConfig struct {
 	BargeInLevel  int `json:"barge_in_level"` // % of the agent's own level the caller must reach while the agent speaks
 	TurnTimeoutS  int `json:"turn_timeout_s"`
 
+	OfficeSound bool `json:"office_sound"` // a soft office sound behind the agent, see package ambience
+
 	Fallback string `json:"fallback"` // Gemini voice used when this chain can't be used
 }
 

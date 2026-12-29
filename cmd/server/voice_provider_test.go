@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"wacalls/internal/agent"
+	"wacalls/internal/ambience"
+	"wacalls/internal/landline/audio"
 )
 
 // The Gemini prompt must stay byte-identical after splitting out the live-call-context block for ElevenLabs.
@@ -80,5 +82,32 @@ func TestMidCallApologyLanguage(t *testing.T) {
 	}
 	if midCallContext("  ") != "" || !strings.Contains(midCallContext("Caller: hi"), "Caller: hi") {
 		t.Error("midCallContext")
+	}
+}
+
+// Only a config with office_sound asks for it; the older configs of every agent don't.
+func TestOfficeSound(t *testing.T) {
+	for v, want := range map[string]bool{`eltts:{"voice_id":"v1"}`: false, `eltts:{"voice_id":"v1","office_sound":true}`: true, "Aoede": false} {
+		if c, _ := agent.ParseCascadeVoiceModel(v); c.OfficeSound != want {
+			t.Errorf("%s: %v", v, c.OfficeSound)
+		}
+	}
+
+	quiet := make([]int16, 160) // a quiet caller, below what the guard lets through while she talks
+	for i := range quiet {
+		quiet[i] = int16(400 * (1 - 2*(i%2)))
+	}
+	level := func(office *ambience.Bed) (out float64, heard bool) {
+		play, echo := audio.NewPlayout(30), &audio.EchoGuard{}
+		for range 150 { // 3 s, she is silent
+			out = max(out, audio.FrameRMS(lineFrame(play, echo, office)))
+		}
+		return out, audio.FrameRMS(echo.Near(quiet)) > 0
+	}
+	if out, heard := level(nil); out != 0 || !heard {
+		t.Errorf("without the office sound: level %v, caller heard %v", out, heard)
+	}
+	if out, heard := level(ambience.New(8000)); out < 100 || !heard {
+		t.Errorf("with the office sound: level %v, caller heard %v", out, heard)
 	}
 }

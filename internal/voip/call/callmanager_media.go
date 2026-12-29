@@ -2,6 +2,7 @@ package call
 
 import (
 	"time"
+	"wacalls/internal/ambience"
 	"wacalls/internal/voip/core"
 	"wacalls/internal/voip/media"
 	"wacalls/internal/voip/transport"
@@ -48,6 +49,24 @@ func (m *CallManager) Duck(level float32) {
 		m.duckNow = 1
 	}
 	m.duckTo = level
+}
+
+// SetAmbience plays a soft background sound behind the agent for the whole call. Calls without one send their audio unchanged.
+func (m *CallManager) SetAmbience(b *ambience.Bed) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ambience = b
+}
+
+// encodeLocked encodes the next frame for the caller, with the background sound when the call has one. frame is left as it is:
+// it may be the shared silence.
+func (m *CallManager) encodeLocked(frame []float32) ([]byte, error) {
+	if m.ambience != nil {
+		m.mixed = append(m.mixed[:0], frame...)
+		m.ambience.Mix(m.mixed)
+		frame = m.mixed
+	}
+	return m.codec.Encode(frame)
 }
 
 func (m *CallManager) duckLocked(frame []float32) {
@@ -154,13 +173,13 @@ func (m *CallManager) dispatchAudioFrameLocked(frame, silence []float32, frameSi
 			m.playQueue = m.playQueue[frameSize:]
 			m.duckLocked(frame)
 			m.wasSilent = false
-			if opus, err := m.codec.Encode(frame); err == nil {
+			if opus, err := m.encodeLocked(frame); err == nil {
 				m.sendOpusFrameLocked(opus)
 			}
 		} else {
 			// In idle / pre-buffering state: send silence keepalive to maintain RTP heartbeat
 			m.wasSilent = true
-			if opus, err := m.codec.Encode(silence); err == nil {
+			if opus, err := m.encodeLocked(silence); err == nil {
 				m.sendOpusFrameLocked(opus)
 			}
 		}
@@ -174,7 +193,7 @@ func (m *CallManager) dispatchAudioFrameLocked(frame, silence []float32, frameSi
 		m.playQueue = m.playQueue[frameSize:]
 		m.duckLocked(frame)
 		m.wasSilent = false
-		if opus, err := m.codec.Encode(frame); err == nil {
+		if opus, err := m.encodeLocked(frame); err == nil {
 			m.sendOpusFrameLocked(opus)
 		}
 	} else if time.Since(m.lastCaptureAt) > 400*time.Millisecond {
@@ -190,13 +209,13 @@ func (m *CallManager) dispatchAudioFrameLocked(frame, silence []float32, frameSi
 			m.playQueue = nil
 			m.wasPlaying = false
 			m.wasSilent = true
-			if opus, err := m.codec.Encode(frame); err == nil {
+			if opus, err := m.encodeLocked(frame); err == nil {
 				m.sendOpusFrameLocked(opus)
 			}
 		} else {
 			m.wasPlaying = false
 			m.wasSilent = true
-			if opus, err := m.codec.Encode(silence); err == nil {
+			if opus, err := m.encodeLocked(silence); err == nil {
 				m.sendOpusFrameLocked(opus)
 			}
 		}
@@ -204,7 +223,7 @@ func (m *CallManager) dispatchAudioFrameLocked(frame, silence []float32, frameSi
 		// Temporary jitter pause while Gemini is still streaming:
 		// PRESERVE playQueue so partial syllables are NEVER destroyed!
 		m.lastPlayingAt = time.Now()
-		if opus, err := m.codec.Encode(silence); err == nil {
+		if opus, err := m.encodeLocked(silence); err == nil {
 			m.sendOpusFrameLocked(opus)
 		}
 	}

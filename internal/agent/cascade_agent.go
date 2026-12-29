@@ -343,6 +343,9 @@ func (a *CascadeAgent) SendSystemCue(text string) {
 	}
 }
 
+// OfficeSound: the owner switched on the soft office sound behind her.
+func (a *CascadeAgent) OfficeSound() bool { return a.cfg.OfficeSound }
+
 // IsModelSpeaking is true while the agent's audio is still playing to the caller, or a reply is still being made.
 func (a *CascadeAgent) IsModelSpeaking() bool {
 	if fb := a.current(); fb != nil {
