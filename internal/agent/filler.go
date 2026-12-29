@@ -33,14 +33,16 @@ var (
 	// The caller asked something: she is thinking.
 	fillersThinking = []string{"21-hm-mid", "23-hmm-mid", "24-mmm-mid", "29-aa-hm-mid", "30-aa-mm-mid"}
 	// The caller told her something: she is following.
-	fillersListening = []string{"12-mm-calm", "18-aah-calm", "26-hm-hm-mid", "27-aa-mid"}
-	// A problem, a "no", a sentence that breaks off: only sounds that are never wrong.
-	fillersNeutral = []string{"12-mm-calm", "21-hm-mid", "23-hmm-mid", "24-mmm-mid"}
+	fillersListening = []string{"12-mm-calm", "21-hm-mid", "23-hmm-mid", "24-mmm-mid", "26-hm-hm-mid"}
+	// A "no", "later", a sentence that breaks off.
+	fillersPausing = []string{"12-mm-calm", "18-aah-calm", "21-hm-mid", "23-hmm-mid", "24-mmm-mid", "27-aa-mid"}
+	// A problem: only sounds that are never wrong.
+	fillersTrouble = []string{"12-mm-calm", "21-hm-mid", "23-hmm-mid", "24-mmm-mid"}
 )
 
 var fillerSounds = func() map[string][]float32 {
 	m := map[string][]float32{}
-	for _, name := range slices.Concat(fillersThinking, fillersListening, fillersNeutral) {
+	for _, name := range slices.Concat(fillersThinking, fillersListening, fillersPausing, fillersTrouble) {
 		b, err := fillerFiles.ReadFile("fillers/" + name + ".wav")
 		if err != nil || len(b) <= wavHeader {
 			panic("filler sound missing: " + name)
@@ -67,7 +69,7 @@ func fillersFor(text string) []string {
 		return nil
 	}
 	if troubleWord.MatchString(text) {
-		return fillersNeutral
+		return fillersTrouble
 	}
 	if strings.HasSuffix(text, "?") || strings.HasSuffix(w[len(w)-1], "ද") || askingWords.MatchString(text) {
 		return fillersThinking
@@ -76,7 +78,7 @@ func fillersFor(text string) []string {
 		return nil
 	}
 	if unfinished(text) || closingWords.MatchString(text) {
-		return fillersNeutral
+		return fillersPausing
 	}
 	return fillersListening
 }

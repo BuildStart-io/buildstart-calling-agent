@@ -13,8 +13,9 @@ func TestFillersFor(t *testing.T) {
 		"මේකෙ ගාන කීයද?": fillersThinking, "ඔව්, ඒක කරන්නේ කොහොමද": fillersThinking, "ඩිලිවරි තියෙනවද": fillersThinking,
 		"தமிழ்ல பேச முடியுமா?": fillersThinking, "How much is it": fillersThinking, "ස්තූතියි, තව එකක් අහන්නද?": fillersThinking,
 		"මම කොළඹ සැලෝන් එකක් කරනවා": fillersListening, "මගේ නම අනුහස්": fillersListening, "I have a small shop in Kandy": fillersListening,
-		"මට ප්‍රශ්නයක් තියෙනවා": fillersNeutral, "ඇයි මේක කැඩිලා තියෙන්නේ?": fillersNeutral, "මට ඒක එපා": fillersNeutral,
-		"නෑ": fillersNeutral, "හරි එතකොට": fillersNeutral, "It is too expensive": fillersNeutral,
+		"ඔව් කියන්න": fillersListening, "පුළුවන්": fillersListening, "මට ප්‍රයිසස් ටික ආපහු කියන්න": fillersListening,
+		"මට ප්‍රශ්නයක් තියෙනවා": fillersTrouble, "ඇයි මේක කැඩිලා තියෙන්නේ?": fillersTrouble, "It is too expensive": fillersTrouble,
+		"මට ඒක එපා": fillersPausing, "නෑ": fillersPausing, "හරි එතකොට": fillersPausing,
 		"ඔව්": nil, "හරි හරි": nil, "ඔව් මිස්": nil, "හලෝ": nil, "Hello?": nil, "ok": nil, "හ්ම්": nil,
 		"බොහොම ස්තූතියි": nil, "thank you, bye": nil, "": nil, "...": nil,
 	} {
@@ -33,9 +34,15 @@ func TestFillerSounds(t *testing.T) {
 			t.Errorf("%s is %d ms long", name, ms)
 		}
 	}
-	for _, kind := range [][]string{fillersThinking, fillersListening, fillersNeutral} {
+	for _, kind := range [][]string{fillersThinking, fillersListening, fillersPausing, fillersTrouble} {
 		if len(kind) <= fillerNotLast {
 			t.Errorf("%v: too few to choose from", kind)
+		}
+	}
+	// "ආ" says "oh, I see": not after an agreement, a request or a complaint.
+	for _, name := range slices.Concat(fillersListening, fillersTrouble) {
+		if strings.Contains(name, "aa") {
+			t.Errorf("%s doesn't fit there", name)
 		}
 	}
 	t.Setenv("FILLER_PERCENT", "")
