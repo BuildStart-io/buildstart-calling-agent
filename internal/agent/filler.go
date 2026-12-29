@@ -19,9 +19,9 @@ import (
 
 const (
 	fillerVoice   = "OOT6r1he50Xkl4nLse5K" // Hasini: another voice must not hum with hers
-	fillerAfter   = 800 * time.Millisecond // since the caller's last sound
+	fillerAfter   = 900 * time.Millisecond // since the caller's last sound
 	fillerLatest  = 1500 * time.Millisecond
-	fillerPercent = 80 // of the turns that a sound fits; FILLER_PERCENT in the environment changes it (0 = off)
+	fillerPercent = 90 // of the turns that a sound fits; FILLER_PERCENT in the environment changes it (0 = off)
 	fillerNotLast = 3  // a sound isn't used again until this many others were
 )
 

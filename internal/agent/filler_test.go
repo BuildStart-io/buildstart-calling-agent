@@ -39,7 +39,7 @@ func TestFillerSounds(t *testing.T) {
 		}
 	}
 	t.Setenv("FILLER_PERCENT", "")
-	if n := fillerChance(fillerVoice); n != 80 {
+	if n := fillerChance(fillerVoice); n != fillerPercent {
 		t.Errorf("chance = %d", n)
 	}
 	if n := fillerChance("another"); n != 0 {
@@ -66,7 +66,7 @@ func (a *CascadeAgent) waiting(text string, silent time.Duration) *cascadeReply 
 	return r
 }
 
-// Four in five turns get a sound, never one of the last three.
+// Nine in ten turns get a sound, never one of the last three.
 func TestFillerChoice(t *testing.T) {
 	a := idle(t)
 	texts := []string{"කීයද?", "මම කොළඹ සැලෝන් එකක් කරනවා", "මට ඒක එපා"}
@@ -79,7 +79,7 @@ func TestFillerChoice(t *testing.T) {
 			t.Fatalf("%v again after %v", a.fillersUsed, last)
 		}
 	}
-	if share := 100 * a.stats.fillers / turns; share < 77 || share > 83 {
+	if share := 100 * a.stats.fillers / turns; share < fillerPercent-3 || share > fillerPercent+3 {
 		t.Errorf("a sound in %d%% of the turns", share)
 	}
 }
@@ -160,12 +160,12 @@ func TestCascadeFiller(t *testing.T) {
 	before, _, _ := c.rec.get()
 	c.talk(400)
 	stopped := time.Now()
-	c.quiet(700)
+	c.quiet(800)
 	if n, _, _ := c.rec.get(); n != before {
-		t.Fatal("a sound before 0.8 s")
+		t.Fatal("a sound before 0.9 s")
 	}
 	eventually(t, "sound", func() bool { c.quiet(20); n, _, _ := c.rec.get(); return n > before })
-	if at := time.Since(stopped); at > 950*time.Millisecond {
+	if at := time.Since(stopped); at > fillerAfter+150*time.Millisecond {
 		t.Errorf("the sound came after %v", at)
 	}
 	n, _, _ := c.rec.get()
