@@ -210,6 +210,7 @@ type cascadeReply struct {
 
 	rounds     []llmRound
 	clean      speechCleaner
+	opening    string // first words that may become the recorded sentence, see recorded_line.go
 	text       string
 	voice      *mouth
 	voiceTries int
@@ -219,6 +220,7 @@ type cascadeReply struct {
 	toolsWait  bool // tools are ready to run once the reply is active
 	toolsBusy  bool
 
+	recorded   []float32 // the recorded sentence, not yet allowed out; it comes before held
 	held       []float32 // audio not yet allowed out
 	unplayed   []float32 // audio taken back at an interruption, already mastered
 	again      []float32 // the words just before it, said again when the line goes on
@@ -874,7 +876,7 @@ func (a *CascadeAgent) goesOnAfter(at *attempt) bool {
 	if !r.hold && at.turn.line == r.line {
 		after = max(0, r.line.fed-at.turn.heard)
 	}
-	left := after + len(r.unplayed) + len(r.held)
+	left := after + len(r.unplayed) + len(r.recorded) + len(r.held)
 	n, _ := r.line.heard(a.cfg.Speed, after)
 	a.mu.Unlock()
 	if r.done && left < cascadeAlmostDone {
@@ -1004,7 +1006,7 @@ func (a *CascadeAgent) think(r *cascadeReply, messages []map[string]any, cue str
 				if r.firstWord.IsZero() {
 					r.firstWord, r.thinkMs = time.Now(), time.Since(started).Milliseconds()
 				}
-				a.addWords(r, r.clean.Push(s))
+				a.onWords(r, r.clean.Push(s))
 			})
 		})
 		a.post(func() { a.onThought(r, res) })
@@ -1042,12 +1044,13 @@ func (a *CascadeAgent) onThought(r *cascadeReply, res llmResult) {
 	}
 	if res.err != nil {
 		a.log.Warn("cascade: no answer from the model", "err", res.err)
-		if r.text == "" {
+		if r.text == "" && r.opening == "" {
 			a.fail("model_failed")
 			return
 		}
 	}
-	a.addWords(r, r.clean.Flush())
+	a.onWords(r, r.clean.Flush())
+	a.noMoreWords(r)
 	r.clean = speechCleaner{}
 	rd := &r.rounds[len(r.rounds)-1]
 	if rd.text != "" {
@@ -1093,7 +1096,7 @@ func (a *CascadeAgent) syncLine(r *cascadeReply) {
 	}
 	a.mu.Lock()
 	r.line.text = r.text
-	r.line.waiting = len(r.unplayed) + int(float64(len(r.held))/a.cfg.Speed)
+	r.line.waiting = len(r.unplayed) + len(r.recorded) + int(float64(len(r.held))/a.cfg.Speed)
 	r.line.allMade = r.done
 	a.mu.Unlock()
 }
@@ -1118,6 +1121,7 @@ func (a *CascadeAgent) release(r *cascadeReply) {
 		r.unplayed = nil
 		a.feed(r, pcm)
 	}
+	a.releaseRecorded(r)
 	if pcm := r.held; len(pcm) > 0 {
 		r.held = nil
 		a.play(r, pcm)
