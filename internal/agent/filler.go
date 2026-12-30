@@ -22,20 +22,20 @@ const (
 	fillerAfter   = 900 * time.Millisecond // since the caller's last sound
 	fillerLatest  = 1500 * time.Millisecond
 	fillerPercent = 90 // of the turns that a sound fits; FILLER_PERCENT in the environment changes it (0 = off)
-	fillerNotLast = 3  // a sound isn't used again until this many others were
+	fillerNotLast = 2  // a sound isn't used again until this many others were
 )
 
 //go:embed fillers/*.wav
 var fillerFiles embed.FS
 
-// The sounds for each kind of turn. Every kind needs more than fillerNotLast.
+// The sounds for each kind of turn, only "hm" and "mm": an "ආ" was too much. Every kind needs more than fillerNotLast.
 var (
 	// The caller asked something: she is thinking.
-	fillersThinking = []string{"21-hm-mid", "23-hmm-mid", "24-mmm-mid", "29-aa-hm-mid", "30-aa-mm-mid"}
+	fillersThinking = []string{"12-mm-calm", "21-hm-mid", "23-hmm-mid", "24-mmm-mid"}
 	// The caller told her something: she is following.
 	fillersListening = []string{"12-mm-calm", "21-hm-mid", "23-hmm-mid", "24-mmm-mid", "26-hm-hm-mid"}
 	// A "no", "later", a sentence that breaks off.
-	fillersPausing = []string{"12-mm-calm", "18-aah-calm", "21-hm-mid", "23-hmm-mid", "24-mmm-mid", "27-aa-mid"}
+	fillersPausing = []string{"12-mm-calm", "21-hm-mid", "23-hmm-mid", "24-mmm-mid"}
 	// A problem: only sounds that are never wrong.
 	fillersTrouble = []string{"12-mm-calm", "21-hm-mid", "23-hmm-mid", "24-mmm-mid"}
 )

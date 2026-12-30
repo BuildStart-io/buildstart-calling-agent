@@ -26,8 +26,8 @@ func TestFillersFor(t *testing.T) {
 }
 
 func TestFillerSounds(t *testing.T) {
-	if len(fillerSounds) != 9 {
-		t.Fatalf("%d sounds, want 9", len(fillerSounds))
+	if len(fillerSounds) != 5 {
+		t.Fatalf("%d sounds, want 5", len(fillerSounds))
 	}
 	for name, pcm := range fillerSounds {
 		if ms := len(pcm) / 16; ms < 400 || ms > 1200 {
@@ -39,10 +39,9 @@ func TestFillerSounds(t *testing.T) {
 			t.Errorf("%v: too few to choose from", kind)
 		}
 	}
-	// "ආ" says "oh, I see": not after an agreement, a request or a complaint.
-	for _, name := range slices.Concat(fillersListening, fillersTrouble) {
+	for name := range fillerSounds {
 		if strings.Contains(name, "aa") {
-			t.Errorf("%s doesn't fit there", name)
+			t.Errorf("%s: no \"ආ\" sounds", name)
 		}
 	}
 	t.Setenv("FILLER_PERCENT", "")
@@ -73,7 +72,7 @@ func (a *CascadeAgent) waiting(text string, silent time.Duration) *cascadeReply 
 	return r
 }
 
-// Nine in ten turns get a sound, never one of the last three.
+// Nine in ten turns get a sound, never one of the last two.
 func TestFillerChoice(t *testing.T) {
 	a := idle(t)
 	texts := []string{"කීයද?", "මම කොළඹ සැලෝන් එකක් කරනවා", "මට ඒක එපා"}
