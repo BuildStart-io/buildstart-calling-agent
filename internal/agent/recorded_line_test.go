@@ -19,9 +19,9 @@ func TestStartsWithDontKnow(t *testing.T) {
 		"Sir, ඒක හොඳයි": {"-", false}, "හරි Sir, ": {"-", false}, "මට තේරුණා.": {"-", false},
 		"Sir, මට ඒක මේ වෙලාවේ කියන්න බැහැ.": {"-", false}, "Sir ගේ business එක": {"-", false},
 	} {
-		end, maybe := startsWithDontKnow(text)
+		line, end, maybe := startsWithRecorded(text)
 		rest := "-"
-		if end > 0 {
+		if line != nil && line.text == dontKnowLine {
 			rest = text[end:]
 		}
 		if rest != want.rest || maybe != want.maybe {
@@ -148,5 +148,46 @@ func TestDontKnowInterruptedGoesOn(t *testing.T) {
 	}
 	if a.release(r); r.hold || len(r.unplayed) != 0 || r.line.fed != len(dontKnowSound) {
 		t.Fatalf("fed = %d of %d", r.line.fed, len(dontKnowSound))
+	}
+}
+
+func TestStartsWithDetails(t *testing.T) {
+	for text, want := range map[string]struct{ found, maybe bool }{
+		detailsLine: {true, false},
+		"අපේ ඒඅයි calling agent එක ගැන විස්තර දැනගන්නද සර් call කලේ? විනාඩි දෙකක් කතා කරන්න පුළුවන්ද?": {true, false},
+		"අපේ ": {false, true}, "අපේ AI calling agent එක ගැන විස්තර දැනගන්නද Sir call කළේ? ": {false, true},
+		"අපේ packages තුනක් තියෙනවා.": {}, "අපේ AI agent එක": {},
+		"අපේ AI calling agent එක ගැන විස්තර දැනගන්නද Ma'am call කළේ? විනාඩි දෙකක් කතා කරන්න පුළුවන්ද?": {}, // the recording says Sir
+	} {
+		line, end, maybe := startsWithRecorded(text)
+		if found := line != nil && line.text == detailsLine && end == len(text); found != want.found || maybe != want.maybe {
+			t.Errorf("%q: found %v, maybe %v", text, found, maybe)
+		}
+	}
+	if s := float64(len(detailsSound)) / ttsSampleRate; s < 5.5 || s > 6.5 {
+		t.Errorf("the recording is %.1f s long", s)
+	}
+}
+
+// After the greeting nobody says anything: her next line is the recording, and it goes on over a hello.
+func TestDetailsAfterTheGreeting(t *testing.T) {
+	f := newFakeChain(t)
+	f.live = func(int, int) (string, bool) { return "හෙලෝ", false }
+	f.brain = func(int, map[string]any) fakeAnswer { return fakeAnswer{words: wordsOf(detailsLine)} }
+	c := newTestCall(t, f, func(o *CascadeOptions) {
+		o.Greeting, o.Config.NaturalOpening, o.Config.VoiceID = openingLine, true, fillerVoice
+	})
+	c.answer()
+	before, _, _ := c.rec.get()
+	greeting := f.said()
+	line, n := c.lastLine(before)
+	if line != detailsLine || n != len(detailsSound) || f.said() != greeting {
+		t.Fatalf("%q with %d samples, want %d; said %q", line, n, len(detailsSound), f.said())
+	}
+	c.quiet(1000)
+	c.talk(400)
+	c.quiet(900)
+	if st := c.a.VoiceStats(); st["listening"] != 1 || st["interrupted"] != 0 || !c.a.IsModelSpeaking() {
+		t.Errorf("a hello stopped it: %v", st)
 	}
 }

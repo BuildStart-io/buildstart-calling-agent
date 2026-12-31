@@ -8,10 +8,23 @@ import (
 	"wacalls/internal/voip/media"
 )
 
-// One sentence is never made fresh: what she says when she doesn't know an answer. When a reply begins with it, the caller
-// hears this recording of Hasini, chosen by ear, and the rest of the reply follows in the normal voice. The Sinhala prompt
-// (elevenlabs.sinhala_speech) has the same sentence. If the model changes a word, the normal voice says it.
+// A few sentences are never made fresh. When a reply begins with one, the caller hears a recording of Hasini, chosen by ear,
+// and the rest of the reply follows in the normal voice. If the model changes a word, the normal voice says it.
 
+// recordedLine is one such sentence.
+type recordedLine struct {
+	name  string // for the log
+	text  string // what the recording says
+	sound []float32
+	ways  [][]string // the wordings it is played for
+}
+
+var recordedLines = []*recordedLine{
+	{"dont-know", dontKnowLine, dontKnowSound, dontKnowWays},
+	{"ai-agent-details", detailsLine, detailsSound, detailsWays},
+}
+
+// What she says when she doesn't know an answer. The Sinhala prompt (elevenlabs.sinhala_speech) has the same sentence.
 const dontKnowLine = "Sir, මට ඒක මේ වෙලාවේ හරියටම කියන්න අමාරුයි. මම team එකත් එක්ක කතා කරලා Sir ට call back කරන්නම්."
 
 //go:embed lines/dont-know.wav
@@ -29,28 +42,51 @@ var dontKnowWays = func() (ways [][]string) {
 	return ways
 }()
 
-// startsWithDontKnow returns where the sentence ends in text, or 0. maybe: text is only the beginning of it so far.
-func startsWithDontKnow(text string) (end int, maybe bool) {
+// What BuildStart's own agent says right after her greeting (Step 1.1 of its sales playbook). Made word by word, it had breaks
+// in the wrong places.
+const detailsLine = "අපේ AI calling agent එක ගැන විස්තර දැනගන්නද Sir call කළේ? විනාඩි දෙකක් කතා කරන්න පුළුවන්ද?"
+
+//go:embed lines/ai-agent-details.wav
+var detailsWav []byte
+
+var detailsSound = media.PCMInt16LEToFloat32(detailsWav[wavHeader:]) // already at her speaking speed
+
+var detailsWays = func() (ways [][]string) {
+	for _, ai := range []string{"AI", "ඒඅයි", "ඒ අයි"} {
+		for _, sir := range []string{"Sir", "සර්"} {
+			for _, did := range []string{"කළේ", "කලේ"} {
+				ways = append(ways, plainWords("අපේ "+ai+" calling agent එක ගැන විස්තර දැනගන්නද "+sir+" call "+did+" විනාඩි දෙකක් කතා කරන්න පුළුවන්ද"))
+			}
+		}
+	}
+	return ways
+}()
+
+// startsWithRecorded returns the recorded sentence that text begins with and where it ends, or nil. maybe: text is only the
+// beginning of one so far.
+func startsWithRecorded(text string) (line *recordedLine, end int, maybe bool) {
 	for _, part := range strings.SplitAfter(text, " ") {
 		end += len(part)
 		w := plainWords(text[:end])
 		maybe = false
-		for _, way := range dontKnowWays {
-			if len(w) <= len(way) && slices.Equal(way[:len(w)], w) {
-				if len(w) == len(way) {
-					return end, false
+		for _, l := range recordedLines {
+			for _, way := range l.ways {
+				if len(w) <= len(way) && slices.Equal(way[:len(w)], w) {
+					if len(w) == len(way) {
+						return l, end, false
+					}
+					maybe = true
 				}
-				maybe = true
 			}
 		}
 		if !maybe {
-			return 0, false
+			return nil, 0, false
 		}
 	}
-	return 0, true
+	return nil, 0, true
 }
 
-// onWords takes the model's words. The first ones of a round wait while they can still become the recorded sentence, which is
+// onWords takes the model's words. The first ones of a round wait while they can still become a recorded sentence, which is
 // one word for nearly every reply.
 func (a *CascadeAgent) onWords(r *cascadeReply, words string) {
 	if words == "" { // only a part of a word has come
@@ -63,13 +99,13 @@ func (a *CascadeAgent) onWords(r *cascadeReply, words string) {
 		return
 	}
 	r.opening += words
-	end, maybe := startsWithDontKnow(r.opening)
+	line, end, maybe := startsWithRecorded(r.opening)
 	if maybe {
 		return
 	}
 	words, r.opening = r.opening, ""
-	if end > 0 {
-		a.playDontKnow(r)
+	if line != nil {
+		a.playRecorded(r, line)
 		words = words[end:]
 	}
 	a.addWords(r, words)
@@ -82,7 +118,7 @@ func (a *CascadeAgent) noMoreWords(r *cascadeReply) {
 	a.addWords(r, words)
 }
 
-func (a *CascadeAgent) playDontKnow(r *cascadeReply) {
+func (a *CascadeAgent) playRecorded(r *cascadeReply, l *recordedLine) {
 	if r.voice == nil && a.lang != "si" {
 		a.setLanguage("si")
 	}
@@ -90,10 +126,10 @@ func (a *CascadeAgent) playDontKnow(r *cascadeReply) {
 		r.text += " "
 	}
 	r.ownWords = true
-	r.text += dontKnowLine + " "
-	r.rounds[len(r.rounds)-1].text = dontKnowLine + " "
-	a.log.Info("cascade: recorded line", "sound", "dont-know")
-	r.recorded = dontKnowSound
+	r.text += l.text + " "
+	r.rounds[len(r.rounds)-1].text = l.text + " "
+	a.log.Info("cascade: recorded line", "sound", l.name)
+	r.recorded = l.sound
 	if r.active && !r.hold {
 		a.releaseRecorded(r)
 	}
