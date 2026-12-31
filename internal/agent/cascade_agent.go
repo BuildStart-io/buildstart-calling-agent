@@ -527,7 +527,11 @@ func (a *CascadeAgent) prepare() {
 	a.reply = r
 	a.history.addReply(r)
 	r.cacheKey = a.tts.cacheKey(r.text)
-	if pcm := spokenLines.get(r.cacheKey); pcm != nil {
+	if pcm := recordedGreeting(a.tts.voiceID, a.opt.Greeting); pcm != nil {
+		a.log.Info("cascade: recorded line", "sound", "greeting")
+		r.recorded = pcm
+		r.done = true
+	} else if pcm := spokenLines.get(r.cacheKey); pcm != nil {
 		r.held = pcm
 		r.done = true
 	} else {

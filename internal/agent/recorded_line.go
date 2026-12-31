@@ -62,6 +62,23 @@ var detailsWays = func() (ways [][]string) {
 	return ways
 }()
 
+// The greeting of BuildStart's own agent when it calls a customer back. It is played for exactly this text, so a new greeting
+// is said by the normal voice until it has a recording of its own.
+const greetingLine = "හෙලෝ Sir, මම Buildstart එකෙන් Hasini. Sir දැන් ගත්ත call එකට call back කරේ."
+
+//go:embed lines/callback-greeting.wav
+var greetingWav []byte
+
+var greetingSound = media.PCMInt16LEToFloat32(greetingWav[wavHeader:]) // already at her speaking speed
+
+// recordedGreeting returns the recording of a greeting, or nil.
+func recordedGreeting(voiceID, text string) []float32 {
+	if voiceID == fillerVoice && strings.TrimSpace(text) == greetingLine {
+		return greetingSound
+	}
+	return nil
+}
+
 // startsWithRecorded returns the recorded sentence that text begins with and where it ends, or nil. maybe: text is only the
 // beginning of one so far.
 func startsWithRecorded(text string) (line *recordedLine, end int, maybe bool) {

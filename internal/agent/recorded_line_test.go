@@ -196,11 +196,56 @@ func TestDetailsAfterTheGreeting(t *testing.T) {
 func TestDetailsThenTheOldQuestion(t *testing.T) {
 	c, before := dontKnowCall(t, fillerVoice, wordsOf("අපේ AI calling agent එක ගැන විස්තර දැනගන්නද Sir call කළේ? විනාඩි දෙකක් කතා කරන්න පුළුවන්ද?")...)
 	greeting := c.f.said()
-	line, n := c.lastLine(before)
-	if line != detailsLine+" විනාඩි දෙකක් කතා කරන්න පුළුවන්ද?" || n < len(detailsSound)+8000 {
-		t.Errorf("%q with %d samples", line, n)
+	line, _ := c.lastLine(before)
+	if line != detailsLine+" විනාඩි දෙකක් කතා කරන්න පුළුවන්ද?" {
+		t.Errorf("%q", line)
 	}
+	eventually(t, "the recording and the rest", func() bool { n, _, _ := c.rec.get(); return n-before >= len(detailsSound)+8000 })
 	if rest := strings.TrimSpace(strings.TrimPrefix(c.f.said(), greeting)); rest != "විනාඩි දෙකක් කතා කරන්න පුළුවන්ද?" {
 		t.Errorf("the voice said %q", rest)
+	}
+}
+
+func TestGreetingRecording(t *testing.T) {
+	if s := float64(len(greetingSound)) / ttsSampleRate; s < 5 || s > 6 {
+		t.Errorf("the recording is %.1f s long", s)
+	}
+	for name, x := range map[string]struct {
+		voice, text string
+		recorded    bool
+	}{
+		"the greeting":  {fillerVoice, greetingLine + "\n", true},
+		"another voice": {"hasini", greetingLine, false},
+		"a new text":    {fillerVoice, strings.Replace(greetingLine, "දැන් ", "", 1), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeChain(t)
+			c := newTestCall(t, f, func(o *CascadeOptions) {
+				o.Greeting, o.Config.VoiceID, o.Config.Speed, o.DeferStart = x.text, x.voice, 1.1, true
+			})
+			c.a.TriggerGreeting()
+			line, n := c.lastLine(0)
+			if line != strings.TrimSpace(x.text) {
+				t.Errorf("the call log says %q", line)
+			}
+			if (n == len(greetingSound)) != x.recorded || (x.recorded && strings.Contains(f.said(), "Buildstart")) {
+				t.Errorf("%d samples, the voice was asked for %q", n, f.said())
+			}
+		})
+	}
+}
+
+// The caller speaks over the recorded greeting: it stops, and only what they heard is in the call log.
+func TestGreetingRecordingInterrupted(t *testing.T) {
+	c := newTestCall(t, newFakeChain(t), func(o *CascadeOptions) { o.Greeting, o.Config.VoiceID = greetingLine, fillerVoice })
+	c.a.TriggerGreeting()
+	eventually(t, "the greeting", func() bool { n, _, _ := c.rec.get(); return n > 0 })
+	c.voice(700)
+	if _, i, _ := c.rec.get(); i != 1 {
+		t.Fatal("the greeting can be interrupted")
+	}
+	c.a.Close()
+	if got := c.lines(); len(got) == 0 || strings.Contains(got[0], "call back") {
+		t.Fatalf("call log = %v", got)
 	}
 }
