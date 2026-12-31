@@ -28,6 +28,7 @@ const (
 	earMaxAge       = 8 * time.Minute
 	sttTotalTimeout = 6 * time.Second
 	sttBackupTries  = 4
+	sttSecondWait   = 2 * time.Second // for the live model's second try, when the backup has had too many requests
 )
 
 type sttConfig struct {
@@ -127,7 +128,8 @@ type heard struct {
 }
 
 // hear waits for the text of a turn whose audio has been sent and ended. If the live model is late or drops the connection,
-// the same audio also goes to the backup model, and whichever answers first is used.
+// the same audio also goes to the backup model, and whichever answers first is used. If the backup has had too many requests,
+// the live model, which has a limit of its own, hears the audio a second time.
 func hear(ctx context.Context, e *ear, audio []float32, c sttConfig) heard {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, sttTotalTimeout)
@@ -164,16 +166,27 @@ func hear(ctx context.Context, e *ear, audio []float32, c sttConfig) heard {
 	}()
 	var grace <-chan time.Time
 	var backupErr error
+	var second *ear
+	var secondFinal chan string
 	for {
 		select {
 		case t := <-e.final:
 			return done(e.collect(t), "live", nil)
+		case t := <-secondFinal:
+			return done(second.collect(t), "live", nil)
 		case r := <-backup:
 			if r.text != "" {
 				return done(r.text, "backup", nil)
 			}
 			if backupErr = r.err; r.err == nil {
 				grace = time.After(100 * time.Millisecond) // both agree there were no words, unless the live text is just landing
+			} else if errors.Is(r.err, errTooManyRequests) {
+				second = openEar(ctx, c)
+				defer second.Close()
+				second.Start()
+				second.Audio(audio)
+				second.End()
+				secondFinal, grace = second.final, time.After(sttSecondWait)
 			} else if dead == nil {
 				return done("", "backup", r.err)
 			} else {
@@ -182,7 +195,7 @@ func hear(ctx context.Context, e *ear, audio []float32, c sttConfig) heard {
 			backup = nil
 		case <-dead:
 			dead = nil
-			if backup == nil && backupErr != nil {
+			if backup == nil && backupErr != nil && second == nil {
 				return done("", "live", backupErr)
 			}
 		case <-grace:
@@ -209,6 +222,9 @@ func (e *ear) collect(text string) string {
 }
 
 var errTranscriberBusy = errors.New("transcriber busy")
+
+// errTooManyRequests: our own limit at Google is used up. Asking again within the same second was refused every time.
+var errTooManyRequests = fmt.Errorf("%w: HTTP 429", errTranscriberBusy)
 
 // errNothingHeard: the live model is connected and gave no text, and the backup couldn't be asked.
 var errNothingHeard = errors.New("no words heard")
@@ -252,7 +268,10 @@ func transcribeOnce(ctx context.Context, body []byte, c sttConfig) (text string,
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return "", false, errTooManyRequests
+		}
+		if resp.StatusCode >= 500 {
 			return "", true, fmt.Errorf("%w: HTTP %d", errTranscriberBusy, resp.StatusCode)
 		}
 		return "", false, fmt.Errorf("transcribe clip: HTTP %d: %.200s", resp.StatusCode, raw)

@@ -125,8 +125,7 @@ const (
 	cascadeGoodbyeWait  = 8 * time.Second
 	cascadeMaxRounds    = 4
 	cascadeFlushAfter   = 120 * time.Millisecond
-	cascadeGapIsSilence = 120 * time.Millisecond
-	cascadeLateGap      = 240 * time.Millisecond // on a line that loses audio: the next piece shows whether one is missing
+	minQuietFrames      = 120 / frameMs
 	cascadePreRoll      = 400 * frameSamples / frameMs
 	cascadeSpareRetry   = 2 * time.Second
 	cascadeEndingWait   = 15 * time.Second
@@ -585,20 +584,23 @@ func (a *CascadeAgent) onTick(now time.Time) {
 	}
 }
 
+// quietGap is how long nothing may arrive before it counts as silence. On an uneven line the caller's speech stops for a
+// moment and then comes all at once, and silence put in between broke their words. Until the first short pause (early) nothing
+// depends on the silence, and it is counted from its beginning, so waiting this long delays no answer.
+func (a *CascadeAgent) quietGap() time.Duration {
+	return time.Duration(max(a.det.early-1, minQuietFrames)*frameMs) * time.Millisecond
+}
+
 // lineQuiet: the phone sends nothing while the caller is silent, so missing audio counts as silence, unless a piece of the
 // caller's speech is known to be on its way.
 func (a *CascadeAgent) lineQuiet(now time.Time, silent func(time.Time)) {
 	if a.frameAt.IsZero() {
 		a.frameAt = now
 	}
-	gap := cascadeGapIsSilence
-	if a.lateAudio.badLine() {
-		gap = cascadeLateGap
-		if a.lateAudio.waiting(now) {
-			a.lastAudio, a.frameAt = now, now
-		}
+	if a.lateAudio.waiting(now) {
+		a.lastAudio, a.frameAt = now, now
 	}
-	if now.Sub(a.lastAudio) <= gap {
+	if now.Sub(a.lastAudio) < a.quietGap() {
 		return
 	}
 	a.in = a.in[:0]

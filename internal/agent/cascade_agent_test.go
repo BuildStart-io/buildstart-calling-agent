@@ -464,6 +464,44 @@ func TestCascadeTranscriberBusy(t *testing.T) {
 	}
 }
 
+// The backup has had too many requests: it isn't asked again, and the live model hears the same audio once more.
+func TestCascadeBackupLimitReached(t *testing.T) {
+	for name, x := range map[string]struct {
+		drop   bool
+		second string
+	}{"nothing heard": {false, "හෙට එන්නම්"}, "connection lost": {true, "හෙට එන්නම්"}, "nothing again": {false, ""}} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeChain(t)
+			f.live = func(turn, _ int) (string, bool) {
+				if turn == 0 {
+					return "", x.drop
+				}
+				return x.second, false
+			}
+			f.clip = func(int) (int, string) { return 429, "" }
+			c := newTestCall(t, f, nil)
+			c.answer()
+			before, _, _ := c.rec.get()
+			c.talk(400)
+			c.quiet(700)
+			eventually(t, "her answer", func() bool { n, _, _ := c.rec.get(); return n > before })
+			_, turns, clips := f.count()
+			f.mu.Lock()
+			same := len(f.turns) == 2 && f.turns[0] == f.turns[1]
+			f.mu.Unlock()
+			if turns != 2 || clips != 1 || !same {
+				t.Errorf("live %d times, backup %d times, same audio: %v", turns, clips, same)
+			}
+			ms := f.request(0)
+			if last := ms[len(ms)-1]; x.second != "" && last["content"] != x.second {
+				t.Errorf("she answers %v", last)
+			} else if x.second == "" && !strings.Contains(last["content"].(string), "say it again") {
+				t.Errorf("she must ask to repeat: %v", last)
+			}
+		})
+	}
+}
+
 // Nothing can transcribe the turn: the agent asks the caller to repeat, and after three such turns Gemini takes over.
 func TestCascadeTranscriberDown(t *testing.T) {
 	f := newFakeChain(t)
