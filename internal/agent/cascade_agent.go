@@ -67,6 +67,7 @@ type CascadeAgent struct {
 	quietFrom time.Time // when the line went quiet
 	nudges    int
 	waits     int
+	helloOver bool // the caller said hello during the greeting; see opening.go
 	ending    time.Time
 	sttFails  int
 	dsp       *media.VoiceMasteringEngine
@@ -206,6 +207,8 @@ type cascadeReply struct {
 	done      bool // nothing more will be said
 	cut       bool // ended early
 	canBeNone bool // saying nothing is a valid answer
+	greeting  bool // the first line of the call
+	intro     bool // the greeting, or what she adds to it by herself; see opening.go
 	ownWords  bool // the model has said something (not only a fixed line)
 
 	rounds     []llmRound
@@ -507,6 +510,7 @@ func (a *CascadeAgent) loop() {
 func (a *CascadeAgent) prepare() {
 	a.refillSpares(time.Now())
 	r := a.newReply()
+	r.greeting, r.intro = true, true
 	r.text = cleanSpeech(a.opt.Greeting)
 	r.rounds = []llmRound{{text: r.text}}
 	a.reply = r
@@ -868,7 +872,11 @@ func (a *CascadeAgent) notHeard() string {
 // goesOnAfter: the caller said something while the agent was speaking, but only to show they are listening, so her line goes on.
 func (a *CascadeAgent) goesOnAfter(at *attempt) bool {
 	r := a.reply
-	if !at.overHer || at.result.err != nil || r == nil || !r.active || !(r.hold || a.unsure) || r.line == nil || !justListening(at.result.text) {
+	if !at.overHer || at.result.err != nil || r == nil || !r.active || !(r.hold || a.unsure) || r.line == nil {
+		return false
+	}
+	hello := a.helloOnly(r, at.result.text)
+	if !hello && !justListening(at.result.text) {
 		return false
 	}
 	a.mu.Lock()
@@ -879,10 +887,10 @@ func (a *CascadeAgent) goesOnAfter(at *attempt) bool {
 	left := after + len(r.unplayed) + len(r.recorded) + len(r.held)
 	n, _ := r.line.heard(a.cfg.Speed, after)
 	a.mu.Unlock()
-	if r.done && left < cascadeAlmostDone {
+	if r.done && left < cascadeAlmostDone && !a.goesOnByItself(r) {
 		return false
 	}
-	return !r.done || !yesWouldAnswer(r.text, n)
+	return !r.done || hello || !yesWouldAnswer(r.text, n)
 }
 
 // messagesSoFar is the conversation for a new answer: a reply that is paused or still playing counts only as far as it was heard.
@@ -915,6 +923,7 @@ func (a *CascadeAgent) settle(at *attempt) {
 	a.quietFrom = time.Now()
 	if at.goesOn { // she didn't stop for it
 		a.log.Info("cascade: the caller is only listening, she kept talking")
+		a.noteHello()
 		a.mu.Lock()
 		a.stats.listening++
 		a.mu.Unlock()
@@ -926,6 +935,7 @@ func (a *CascadeAgent) settle(at *attempt) {
 	}
 	if h.text != "" && a.goesOnAfter(at) {
 		a.log.Info("cascade: the caller is only listening, going on")
+		a.noteHello()
 		at.drop()
 		a.mu.Lock()
 		a.stats.listening++
@@ -1701,6 +1711,11 @@ func (a *CascadeAgent) checkSilence(now time.Time) {
 		a.emitLine()
 		a.ending = now
 		go a.callTool(llmCall{Name: "end_call", Args: "{}"})
+		return
+	} else if a.goesOnByItself(a.reply) {
+		if quiet >= a.openingPause() {
+			a.goOnAfterGreeting()
+		}
 		return
 	} else if quiet < time.Duration(a.cfg.TurnTimeoutS)*time.Second {
 		return

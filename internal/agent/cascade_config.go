@@ -35,6 +35,8 @@ type CascadeConfig struct {
 
 	OfficeSound bool `json:"office_sound"` // a soft office sound behind the agent, see package ambience
 
+	NaturalOpening bool `json:"natural_opening"` // see opening.go
+
 	Fallback string `json:"fallback"` // Gemini voice used when this chain can't be used
 }
 
