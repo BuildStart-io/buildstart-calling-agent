@@ -154,17 +154,17 @@ func TestDontKnowInterruptedGoesOn(t *testing.T) {
 func TestStartsWithDetails(t *testing.T) {
 	for text, want := range map[string]struct{ found, maybe bool }{
 		detailsLine: {true, false},
-		"අපේ ඒඅයි calling agent එක ගැන විස්තර දැනගන්නද සර් call කලේ? විනාඩි දෙකක් කතා කරන්න පුළුවන්ද?": {true, false},
-		"අපේ ": {false, true}, "අපේ AI calling agent එක ගැන විස්තර දැනගන්නද Sir call කළේ? ": {false, true},
+		"අපේ ඒඅයි calling agent එක ගැන විස්තර දැනගන්නද සර් call කලේ?": {true, false}, "අපේ AI calling agent එක ගැන විස්තර දැනගන්නද Sir call කළේ? ": {true, false},
+		"අපේ ": {false, true}, "අපේ AI calling agent එක ගැන විස්තර දැනගන්නද Sir call ": {false, true},
 		"අපේ packages තුනක් තියෙනවා.": {}, "අපේ AI agent එක": {},
-		"අපේ AI calling agent එක ගැන විස්තර දැනගන්නද Ma'am call කළේ? විනාඩි දෙකක් කතා කරන්න පුළුවන්ද?": {}, // the recording says Sir
+		"අපේ AI calling agent එක ගැන විස්තර දැනගන්නද Ma'am call කරේ?": {}, // the recording says Sir
 	} {
 		line, end, maybe := startsWithRecorded(text)
 		if found := line != nil && line.text == detailsLine && end == len(text); found != want.found || maybe != want.maybe {
 			t.Errorf("%q: found %v, maybe %v", text, found, maybe)
 		}
 	}
-	if s := float64(len(detailsSound)) / ttsSampleRate; s < 5.5 || s > 6.5 {
+	if s := float64(len(detailsSound)) / ttsSampleRate; s < 4 || s > 5 {
 		t.Errorf("the recording is %.1f s long", s)
 	}
 }
@@ -189,5 +189,18 @@ func TestDetailsAfterTheGreeting(t *testing.T) {
 	c.quiet(900)
 	if st := c.a.VoiceStats(); st["listening"] != 1 || st["interrupted"] != 0 || !c.a.IsModelSpeaking() {
 		t.Errorf("a hello stopped it: %v", st)
+	}
+}
+
+// A playbook that still has the older, longer sentence: the recording plays and the normal voice says the rest.
+func TestDetailsThenTheOldQuestion(t *testing.T) {
+	c, before := dontKnowCall(t, fillerVoice, wordsOf("අපේ AI calling agent එක ගැන විස්තර දැනගන්නද Sir call කළේ? විනාඩි දෙකක් කතා කරන්න පුළුවන්ද?")...)
+	greeting := c.f.said()
+	line, n := c.lastLine(before)
+	if line != detailsLine+" විනාඩි දෙකක් කතා කරන්න පුළුවන්ද?" || n < len(detailsSound)+8000 {
+		t.Errorf("%q with %d samples", line, n)
+	}
+	if rest := strings.TrimSpace(strings.TrimPrefix(c.f.said(), greeting)); rest != "විනාඩි දෙකක් කතා කරන්න පුළුවන්ද?" {
+		t.Errorf("the voice said %q", rest)
 	}
 }

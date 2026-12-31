@@ -44,7 +44,7 @@ var dontKnowWays = func() (ways [][]string) {
 
 // What BuildStart's own agent says right after her greeting (Step 1.1 of its sales playbook). Made word by word, it had breaks
 // in the wrong places.
-const detailsLine = "අපේ AI calling agent එක ගැන විස්තර දැනගන්නද Sir call කළේ? විනාඩි දෙකක් කතා කරන්න පුළුවන්ද?"
+const detailsLine = "අපේ AI calling agent එක ගැන විස්තර දැනගන්නද Sir call කරේ?"
 
 //go:embed lines/ai-agent-details.wav
 var detailsWav []byte
@@ -54,8 +54,8 @@ var detailsSound = media.PCMInt16LEToFloat32(detailsWav[wavHeader:]) // already 
 var detailsWays = func() (ways [][]string) {
 	for _, ai := range []string{"AI", "ඒඅයි", "ඒ අයි"} {
 		for _, sir := range []string{"Sir", "සර්"} {
-			for _, did := range []string{"කළේ", "කලේ"} {
-				ways = append(ways, plainWords("අපේ "+ai+" calling agent එක ගැන විස්තර දැනගන්නද "+sir+" call "+did+" විනාඩි දෙකක් කතා කරන්න පුළුවන්ද"))
+			for _, did := range []string{"කරේ", "කළේ", "කලේ"} {
+				ways = append(ways, plainWords("අපේ "+ai+" calling agent එක ගැන විස්තර දැනගන්නද "+sir+" call "+did))
 			}
 		}
 	}
