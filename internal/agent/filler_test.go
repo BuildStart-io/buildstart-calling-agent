@@ -72,7 +72,7 @@ func (a *CascadeAgent) waiting(text string, silent time.Duration) *cascadeReply 
 	return r
 }
 
-// Nine in ten turns get a sound, never one of the last two.
+// Seven in ten turns get a sound, never one of the last two.
 func TestFillerChoice(t *testing.T) {
 	a := idle(t)
 	texts := []string{"කීයද?", "මම කොළඹ සැලෝන් එකක් කරනවා", "මට ඒක එපා"}
@@ -147,7 +147,14 @@ func TestFillerInterruptedKeepsTheWholeAnswer(t *testing.T) {
 // slowThought is long enough for a sound, and just too short for the model to be asked a second time.
 const slowThought = llmAskAgainAfter - 50*time.Millisecond
 
+// fillerCall is a call in which she has already said something after the greeting.
 func fillerCall(t *testing.T, think time.Duration) *testCall {
+	c := newFillerCall(t, think)
+	c.a.post(func() { c.a.history.addReply(&cascadeReply{text: "x"}) })
+	return c
+}
+
+func newFillerCall(t *testing.T, think time.Duration) *testCall {
 	t.Setenv("FILLER_PERCENT", "100")
 	f := newFakeChain(t)
 	f.live = func(int, int) (string, bool) { return "මේකෙ ගාන කීයද?", false }
@@ -193,6 +200,43 @@ func TestCascadeFiller(t *testing.T) {
 	if ms := c.a.VoiceStats()["reply_ms_p50"].(int); ms < 1500 { // the reply time stays the time to the real answer
 		t.Errorf("reply time = %d ms", ms)
 	}
+}
+
+// The first answer after the greeting comes without a sound, the next one with it.
+func TestCascadeNoFillerRightAfterTheGreeting(t *testing.T) {
+	c := newFillerCall(t, slowThought)
+	c.talk(400)
+	eventually(t, "first answer", func() bool {
+		c.quiet(100)
+		return strings.Contains(strings.Join(c.lines(), "|"), "කියන්නම්.")
+	})
+	if n := fillers(c); n != 0 {
+		t.Fatalf("%d sounds before the first answer", n)
+	}
+	c.quiet(300)
+	c.talk(400)
+	eventually(t, "sound before the second answer", func() bool { c.quiet(20); return fillers(c) == 1 })
+}
+
+func TestPastGreeting(t *testing.T) {
+	h := &callHistory{}
+	step := func(what string, want bool) {
+		t.Helper()
+		if got := h.pastGreeting(); got != want {
+			t.Errorf("%s: %v, want %v", what, got, want)
+		}
+	}
+	h.add("system", "x")
+	step("start", false)
+	h.addReply(&cascadeReply{text: "greeting"})
+	h.add("user", "x")
+	step("greeting", false)
+	h.addReply(&cascadeReply{text: "x", cut: true})
+	step("the caller went on before the answer was heard", false)
+	h.addReply(&cascadeReply{})
+	step("nothing to say", false)
+	h.addReply(&cascadeReply{text: "x", cut: true, heardRunes: 1})
+	step("answer, interrupted", true)
 }
 
 func TestCascadeFillerNotBeforeAFastAnswer(t *testing.T) {

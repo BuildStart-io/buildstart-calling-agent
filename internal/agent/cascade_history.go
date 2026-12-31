@@ -32,6 +32,21 @@ func (h *callHistory) addReply(r *cascadeReply) { h.items = append(h.items, hist
 func (h *callHistory) callerSpoke() bool {
 	return slices.ContainsFunc(h.items, func(it historyItem) bool { return it.role == "user" && !strings.HasPrefix(it.text, "[") })
 }
+
+// pastGreeting: the caller has heard something from the agent besides the greeting, which is always the first reply.
+func (h *callHistory) pastGreeting() bool {
+	greeting := true
+	for _, it := range h.items {
+		if r := it.reply; r != nil {
+			if !greeting && r.text != "" && (!r.cut || r.heardRunes > 0) {
+				return true
+			}
+			greeting = false
+		}
+	}
+	return false
+}
+
 func (h *callHistory) messages() []map[string]any {
 	var out []map[string]any
 	for _, it := range h.items {

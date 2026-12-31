@@ -15,13 +15,14 @@ import (
 
 // Short sounds ("හ්ම්") that CascadeAgent makes while its answer is still being thought up, so the line isn't silent. They are
 // fixed recordings of Hasini, chosen by ear. They are not part of the answer: the model, the transcript and the reply times
-// don't know about them, and one never plays once the answer's first word is there.
+// don't know about them, and one never plays once the answer's first word is there. The first thing she says after the greeting
+// never has one.
 
 const (
 	fillerVoice   = "OOT6r1he50Xkl4nLse5K" // Hasini: another voice must not hum with hers
 	fillerAfter   = 900 * time.Millisecond // since the caller's last sound
 	fillerLatest  = 1500 * time.Millisecond
-	fillerPercent = 90 // of the turns that a sound fits; FILLER_PERCENT in the environment changes it (0 = off)
+	fillerPercent = 70 // of the turns that a sound fits; FILLER_PERCENT in the environment changes it (0 = off)
 	fillerNotLast = 2  // a sound isn't used again until this many others were
 )
 

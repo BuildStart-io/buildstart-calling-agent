@@ -967,7 +967,9 @@ func (a *CascadeAgent) settle(at *attempt) {
 	} else {
 		a.history.add("user", h.text)
 		a.transcript("user", h.text, time.Now())
-		r.fillers = fillersFor(h.text)
+		if a.history.pastGreeting() {
+			r.fillers = fillersFor(h.text)
+		}
 	}
 	a.reply = r
 	a.history.addReply(r)
