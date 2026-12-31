@@ -231,7 +231,7 @@ While `LANDLINE_ENABLED` is not `true`, nothing starts and the `/api/v1/landline
 | `LANDLINE_NOISE_GATE` / `LANDLINE_ECHO_GUARD` | `true` | Line-noise and echo handling (set `false` only for diagnosis). |
 | `LANDLINE_OFFER_SETUP` | `active` | DTLS role offered on outbound calls (`active` or `actpass`). |
 
-Gemini uses `GEMINI_API_KEY_GLOBAL` (else `GEMINI_API_KEY`).
+Gemini uses `GEMINI_API_KEY_GLOBAL` (else `GEMINI_API_KEY`). The local voice transcribes with `GEMINI_TRANSCRIBE_API_KEY` only.
 
 **Routes** (global API key only; any other key gets 404):
 - `GET /api/v1/landline/status`

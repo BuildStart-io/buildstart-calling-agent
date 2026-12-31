@@ -440,14 +440,14 @@ func (c *landlineCall) buildAgent(cfg AgentConfigRow, opts landlineCallOptions, 
 		return gl
 	}
 
-	elKey, orKey := localVoiceKeys()
-	if useLocalVoice && (elKey == "" || orKey == "") {
-		c.log.Warn("landline agent uses the local voice but ELEVENLABS_API_KEY or OPENROUTER_API_KEY is not set; using the Gemini fallback voice")
+	elKey, orKey, sttKey, keysOK := localVoiceKeys()
+	if useLocalVoice && !keysOK {
+		c.log.Warn("landline agent uses the local voice but ELEVENLABS_API_KEY, OPENROUTER_API_KEY or GEMINI_TRANSCRIBE_API_KEY is not set; using the Gemini fallback voice")
 		useLocalVoice = false
 	}
 	if useLocalVoice {
 		o := agent.CascadeOptions{
-			Config: localVoice, ElevenLabsKey: elKey, OpenRouterKey: orKey, STTKey: geminiAPIKeyForPlatform("global"),
+			Config: localVoice, ElevenLabsKey: elKey, OpenRouterKey: orKey, STTKey: sttKey,
 			Prompt: cfg.BusinessPrompt, CallContext: landlineContext(cfg, c.phone, c.direction, opts.Context),
 			Greeting: greeting, DeferStart: c.direction != "inbound",
 		}

@@ -56,18 +56,19 @@ func TestCreateCallVoice(t *testing.T) {
 	t.Setenv("GEMINI_API_KEY", "g")
 	local := `eltts:{"voice_id":"v1","fallback":"Zephyr","speed":1.1}`
 	for _, c := range []struct {
-		model, el, or string
-		cascade       bool
+		model, el, or, stt string
+		cascade            bool
 	}{
-		{"Aoede", "e", "o", false}, {"", "e", "o", false}, {"elevenlabs:agent_1:Zephyr", "e", "o", false},
-		{local, "e", "o", true}, {local, "", "o", false}, {local, "e", "", false},
+		{"Aoede", "e", "o", "t", false}, {"", "e", "o", "t", false}, {"elevenlabs:agent_1:Zephyr", "e", "o", "t", false},
+		{local, "e", "o", "t", true}, {local, "", "o", "t", false}, {local, "e", "", "t", false}, {local, "e", "o", "", false},
 	} {
 		t.Setenv("ELEVENLABS_API_KEY", c.el)
 		t.Setenv("OPENROUTER_API_KEY", c.or)
+		t.Setenv("GEMINI_TRANSCRIBE_API_KEY", c.stt)
 		lc := &landlineCall{log: slog.New(slog.NewTextHandler(io.Discard, nil)), direction: "outbound", phone: "+9477"}
 		va := lc.buildAgent(AgentConfigRow{VoiceModel: c.model, BusinessPrompt: "P"}, landlineCallOptions{}, 300)
 		if _, got := va.(*agent.CascadeAgent); got != c.cascade {
-			t.Errorf("%q el=%q or=%q: local voice = %v, want %v", c.model, c.el, c.or, got, c.cascade)
+			t.Errorf("%q el=%q or=%q stt=%q: local voice = %v, want %v", c.model, c.el, c.or, c.stt, got, c.cascade)
 		}
 		va.Close()
 	}

@@ -88,9 +88,13 @@ func geminiAPIKeyForPlatform(platform string) string {
 	return strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
 }
 
-// localVoiceKeys are the two extra keys the local voice needs (its transcription uses the Gemini key).
-func localVoiceKeys() (elevenLabs, openRouter string) {
-	return strings.TrimSpace(os.Getenv("ELEVENLABS_API_KEY")), strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY"))
+// localVoiceKeys are the keys the local voice needs. Transcribing has a Gemini key of its own (a paid one, with higher limits);
+// the general Gemini key is never used for it.
+func localVoiceKeys() (elevenLabs, openRouter, transcribe string, ok bool) {
+	elevenLabs = strings.TrimSpace(os.Getenv("ELEVENLABS_API_KEY"))
+	openRouter = strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY"))
+	transcribe = strings.TrimSpace(os.Getenv("GEMINI_TRANSCRIBE_API_KEY"))
+	return elevenLabs, openRouter, transcribe, elevenLabs != "" && openRouter != "" && transcribe != ""
 }
 
 func (s *Session) buildCallPrompt(cfg AgentConfigRow, peerNum, direction, callContext string) string {
@@ -308,14 +312,14 @@ func (s *Session) createCall(callID, peerNum, direction string, preloaded *Agent
 				return gl
 			}
 
-			elKey, orKey := localVoiceKeys()
-			if useLocalVoice && (elKey == "" || orKey == "") {
-				s.log.Warn("agent uses the local voice but ELEVENLABS_API_KEY or OPENROUTER_API_KEY is not set; using the Gemini fallback voice", "call_id", callID)
+			elKey, orKey, sttKey, keysOK := localVoiceKeys()
+			if useLocalVoice && !keysOK {
+				s.log.Warn("agent uses the local voice but ELEVENLABS_API_KEY, OPENROUTER_API_KEY or GEMINI_TRANSCRIBE_API_KEY is not set; using the Gemini fallback voice", "call_id", callID)
 				useLocalVoice = false
 			}
 			if useLocalVoice {
 				o := agent.CascadeOptions{
-					Config: localVoice, ElevenLabsKey: elKey, OpenRouterKey: orKey, STTKey: rawKey,
+					Config: localVoice, ElevenLabsKey: elKey, OpenRouterKey: orKey, STTKey: sttKey,
 					Prompt: cfg.BusinessPrompt, CallContext: s.buildCallContext(cfg, peerNum, direction, opts.Context),
 					Greeting: effectiveGreeting, DeferStart: direction != "inbound",
 				}
