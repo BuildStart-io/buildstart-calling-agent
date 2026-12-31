@@ -126,6 +126,7 @@ type GeminiLiveAgent struct {
 	dsp                 *media.VoiceMasteringEngine
 
 	audioInCh chan []float32
+	lateAudio
 
 	prewarmMu         sync.Mutex
 	prewarmedGreeting []float32
@@ -711,6 +712,9 @@ func (g *GeminiLiveAgent) writeAudioLoop() {
 				continue
 			}
 			if !lastAudioReceivedAt.IsZero() && time.Since(lastAudioReceivedAt) < 75*time.Millisecond {
+				continue
+			}
+			if g.lateAudio.waiting(time.Now()) {
 				continue
 			}
 			sendPayload(silenceB64)

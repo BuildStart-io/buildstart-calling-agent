@@ -276,9 +276,24 @@ func (m *CallManager) onRelayData(data []byte) {
 			go m.relay.ResendSubscriptions()
 		}
 	}
-	srtp := m.srtpSession
-	codec := m.codec
+	if m.inbox == nil {
+		m.inbox = &audioInbox{}
+	}
+	inbox := m.inbox
 	m.mu.Unlock()
+
+	m.receiveAudio(inbox, ssrc, uint16(data[2])<<8|uint16(data[3]), data)
+}
+
+// playPacket decrypts and decodes one packet of caller audio and hands it on. Packets must come in the order they were spoken.
+func (m *CallManager) playPacket(data []byte) {
+	m.mu.Lock()
+	srtp, codec := m.srtpSession, m.codec
+	m.mu.Unlock()
+	if srtp == nil || codec == nil {
+		return // the call has just ended
+	}
+	ssrc := uint32(data[8])<<24 | uint32(data[9])<<16 | uint32(data[10])<<8 | uint32(data[11])
 
 	pkt, err := srtp.Unprotect(data)
 	if err != nil {

@@ -112,6 +112,7 @@ func (m *CallManager) cleanupMedia() {
 	}
 	m.rtpSession = nil
 	m.srtpSession = nil
+	m.inbox = nil
 	m.firstPacketSent = false
 	m.initialTransportSent = false
 	m.outgoingPreacceptSent = false

@@ -624,6 +624,14 @@ func (s *Session) wireCall(cm *call.CallManager, callID string) {
 			_ = ac.bridge.WritePCM(pcm16)
 		}
 	}
+
+	cm.OnPeerAudioLate = func(wait time.Duration) {
+		if ac, ok := s.reg.get(callID); ok {
+			if l, ok := ac.voiceAgent.(interface{ CallerAudioLate(time.Duration) }); ok {
+				l.CallerAudioLate(wait)
+			}
+		}
+	}
 }
 
 func (s *Session) startOutgoingWithOptions(ctx context.Context, peer types.JID, isVideo bool, opts OutboundCallOptions) (string, error) {

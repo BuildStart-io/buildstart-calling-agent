@@ -49,6 +49,7 @@ type CascadeAgent struct {
 	wake   chan struct{}
 
 	audioInCh chan []float32
+	lateAudio
 
 	// Loop state.
 	in        []float32
@@ -125,6 +126,7 @@ const (
 	cascadeMaxRounds    = 4
 	cascadeFlushAfter   = 120 * time.Millisecond
 	cascadeGapIsSilence = 120 * time.Millisecond
+	cascadeLateGap      = 240 * time.Millisecond // on a line that loses audio: the next piece shows whether one is missing
 	cascadePreRoll      = 400 * frameSamples / frameMs
 	cascadeSpareRetry   = 2 * time.Second
 	cascadeEndingWait   = 15 * time.Second
@@ -335,6 +337,15 @@ func (a *CascadeAgent) FeedCallerAudio(pcm16 []float32) {
 		default:
 		}
 	}
+}
+
+// CallerAudioLate: a piece of the caller's speech is on its way, so the line isn't silent; see late_audio.go.
+func (a *CascadeAgent) CallerAudioLate(wait time.Duration) {
+	if fb, ok := a.current().(interface{ CallerAudioLate(time.Duration) }); ok {
+		fb.CallerAudioLate(wait)
+		return
+	}
+	a.lateAudio.CallerAudioLate(wait)
 }
 
 // SendSystemCue gives the agent background information without interrupting it (e.g. the 30-second warning).
@@ -557,19 +568,8 @@ func (a *CascadeAgent) onTick(now time.Time) {
 	if !a.callActive.Load() || !a.enabled.Load() {
 		return
 	}
-	// The phone sends nothing while the caller is silent, so missing audio counts as silence.
-	if a.frameAt.IsZero() {
-		a.frameAt = now
-	}
-	if now.Sub(a.lastAudio) > cascadeGapIsSilence {
-		a.in = a.in[:0]
-		for silence := make([]float32, frameSamples); now.Sub(a.frameAt) >= frameMs*time.Millisecond; a.frameAt = a.frameAt.Add(frameMs * time.Millisecond) {
-			if now.Sub(a.frameAt) > time.Second {
-				a.frameAt = now.Add(-time.Second)
-			}
-			a.frame(silence, now)
-		}
-	}
+	silence := make([]float32, frameSamples)
+	a.lineQuiet(now, func(now time.Time) { a.frame(silence, now) })
 	if !a.lastFeed.IsZero() && now.Sub(a.lastFeed) > cascadeFlushAfter {
 		a.feedRest()
 	}
@@ -578,6 +578,31 @@ func (a *CascadeAgent) onTick(now time.Time) {
 	a.checkSilence(now)
 	if r := a.reply; r != nil && r.done && !r.hold && !a.playing() {
 		a.emitLine()
+	}
+}
+
+// lineQuiet: the phone sends nothing while the caller is silent, so missing audio counts as silence, unless a piece of the
+// caller's speech is known to be on its way.
+func (a *CascadeAgent) lineQuiet(now time.Time, silent func(time.Time)) {
+	if a.frameAt.IsZero() {
+		a.frameAt = now
+	}
+	gap := cascadeGapIsSilence
+	if a.lateAudio.badLine() {
+		gap = cascadeLateGap
+		if a.lateAudio.waiting(now) {
+			a.lastAudio, a.frameAt = now, now
+		}
+	}
+	if now.Sub(a.lastAudio) <= gap {
+		return
+	}
+	a.in = a.in[:0]
+	for ; now.Sub(a.frameAt) >= frameMs*time.Millisecond; a.frameAt = a.frameAt.Add(frameMs * time.Millisecond) {
+		if now.Sub(a.frameAt) > time.Second {
+			a.frameAt = now.Add(-time.Second)
+		}
+		silent(now)
 	}
 }
 

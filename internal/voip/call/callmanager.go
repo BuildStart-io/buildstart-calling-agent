@@ -37,6 +37,7 @@ type CallManager struct {
 	outgoingPreacceptSent bool
 	acceptedByJid         string
 	debeEnabled           bool
+	inbox                 *audioInbox // this call's caller audio, put back in order; see callmanager_inbox.go
 
 	encodeBuf    []float32
 	encodeBufPos int
@@ -61,6 +62,8 @@ type CallManager struct {
 	OnIncoming    func(*CallInfo)
 	OnEnded       func(*CallInfo)
 	OnPeerAudio   func([]float32)
+	// OnPeerAudioLate: a piece of the caller's speech is missing and waited for, at most this long; 0 = it goes on.
+	OnPeerAudioLate func(time.Duration)
 }
 
 func NewCallManager(sock core.VoipSocket, log *slog.Logger) *CallManager {

@@ -33,6 +33,7 @@ type callDiag struct {
 	firstAudioAt                     time.Time
 	lastDecryptErr                   string
 	seenSsrc                         uint32
+	late, missed                     int
 }
 
 // Diagnostics is the summary written to the log and sent with call.missed.
@@ -59,6 +60,8 @@ type Diagnostics struct {
 	DroppedEarly   int                   `json:"dropped_not_ready"` // audio before our keys were ready
 	ExpectedSsrc   uint32                `json:"expected_ssrc"`
 	SeenSsrc       uint32                `json:"seen_ssrc"`
+	AudioLate      int                   `json:"audio_late"`   // packets that arrived out of order (put back in order)
+	AudioMissed    int                   `json:"audio_missed"` // packets that never came, or too late to use
 }
 
 func (d *callDiag) begin() {
@@ -69,6 +72,7 @@ func (d *callDiag) begin() {
 	d.rtcp, d.audio, d.otherRTP, d.notReady = 0, 0, 0, 0
 	d.decryptErrs, d.decodeErrs, d.decoded = 0, 0, 0
 	d.lastDecryptErr, d.seenSsrc = "", 0
+	d.late, d.missed = 0, 0
 }
 
 func (d *callDiag) accepted() {
@@ -269,6 +273,7 @@ func (m *CallManager) Diagnostics(c *CallInfo) Diagnostics {
 	r.AudioIn, r.AudioDecoded, r.DecryptErrors, r.DecodeErrors = d.audio, d.decoded, d.decryptErrs, d.decodeErrs
 	r.RtcpIn, r.OtherRtpIn, r.DroppedEarly = d.rtcp, d.otherRTP, d.notReady
 	r.LastDecryptErr, r.SeenSsrc = d.lastDecryptErr, d.seenSsrc
+	r.AudioLate, r.AudioMissed = d.late, d.missed
 	r.Verdict = verdict(r, incoming)
 	return r
 }
