@@ -263,7 +263,8 @@ func NewCascadeAgent(o CascadeOptions, log *slog.Logger) *CascadeAgent {
 	a := &CascadeAgent{
 		opt: o, cfg: c, log: log.With("component", "cascade"), ctx: ctx, cancel: cancel,
 		stt: sttConfig{apiKey: o.STTKey, model: c.STTModel, backup: c.STTBackup, langs: c.STTLangs, vocab: c.Vocabulary,
-			backupAfter: time.Duration(c.STTBackupAfter) * time.Millisecond, wsBase: o.GeminiWSBase, httpBase: o.GeminiHTTPBase, http: cascadeHTTP},
+			backupAfter: time.Duration(c.STTBackupAfter) * time.Millisecond, wsBase: o.GeminiWSBase, httpBase: o.GeminiHTTPBase, http: cascadeHTTP,
+			log: newSTTLog(log.With("component", "transcribe"), o.STTKey)},
 		llm: llmConfig{apiKey: o.OpenRouterKey, model: c.LLM, spare: c.LLMSpare, effort: c.Thinking, tools: llmTools(o.Tools), base: o.OpenRouterBase, http: cascadeHTTP},
 		tts: ttsConfig{apiKey: o.ElevenLabsKey, voiceID: c.VoiceID, model: c.TTSModel, dict: c.Dictionary, lang: c.Lang,
 			stability: c.Stability, similarity: c.Similarity, base: o.ElevenLabsBase},
@@ -467,6 +468,7 @@ func (a *CascadeAgent) Close() {
 	if fb := a.current(); fb != nil {
 		fb.Close()
 	}
+	a.stt.log.summary()
 	st := a.VoiceStats()
 	a.log.Info("cascade: conversation closed", "caller_turns", st["caller_turns"], "reply_ms_p50", st["reply_ms_p50"], "reply_ms_p90", st["reply_ms_p90"],
 		"interrupted", st["interrupted"], "noise", st["noise_ignored"], "stt_backup", st["stt_backup_used"], "tts_chars", st["tts_chars"],
@@ -853,11 +855,11 @@ func (a *CascadeAgent) onHeard(at *attempt, h heard, samples int) {
 	}
 	a.mu.Unlock()
 	if at.overHer && at.turn.voice.voiced < cascadeVoiceStops && errors.Is(h.err, errNothingHeard) {
-		a.log.Info("cascade: no words and hardly any voice, but the backup could not confirm it", "err", redactErr(h.err))
+		a.log.Info("cascade: no words and hardly any voice, but the backup could not confirm it", "err", a.stt.log.why(h.err))
 		h = heard{source: h.source, ms: h.ms} // noise
 	}
 	if h.err != nil {
-		a.log.Warn("cascade: turn could not be heard", "err", redactErr(h.err), "ms", h.ms)
+		a.log.Warn("cascade: turn could not be heard", "err", a.stt.log.why(h.err), "ms", h.ms)
 		if a.sttFails++; a.sttFails >= cascadeMaxSTTFails {
 			a.fail("transcription_failed")
 			return

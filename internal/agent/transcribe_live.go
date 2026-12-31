@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"wacalls/internal/voip/media"
@@ -37,6 +38,7 @@ type sttConfig struct {
 	backupAfter           time.Duration
 	wsBase, httpBase      string
 	http                  *http.Client
+	log                   *sttLog
 }
 
 // ear is one transcription connection, for one caller turn.
@@ -44,10 +46,14 @@ type ear struct {
 	link  *wsLink
 	final chan string
 	lang  string // languages it was opened with, joined
+
+	no           int // for the log: the call's how many-th connection
+	ready, inUse atomic.Bool
+	last         atomic.Value // string: the kind of the last message that had no words
 }
 
 func openEar(ctx context.Context, c sttConfig) *ear {
-	e := &ear{final: make(chan string, 8), lang: strings.Join(c.langs, ",")}
+	e := &ear{final: make(chan string, 8), lang: strings.Join(c.langs, ","), no: c.log.count("connections")}
 	transcription := map[string]any{"languageCodes": c.langs}
 	if len(c.vocab) > 0 {
 		transcription["customVocabulary"] = c.vocab
@@ -61,8 +67,13 @@ func openEar(ctx context.Context, c sttConfig) *ear {
 	}}
 	e.link = openLink(ctx, wsLinkOptions{
 		dial: func(ctx context.Context) (*websocket.Conn, error) {
-			conn, _, err := websocket.Dial(ctx, c.wsBase+"/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+			conn, resp, err := websocket.Dial(ctx, c.wsBase+"/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
 				&websocket.DialOptions{HTTPHeader: http.Header{"X-Goog-Api-Key": {c.apiKey}}})
+			if err != nil && resp != nil && resp.Body != nil {
+				if raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10)); len(raw) > 0 {
+					err = fmt.Errorf("%w: %s", err, googleReason(raw))
+				}
+			}
 			return conn, err
 		},
 		first: setup, waitReady: true,
@@ -76,10 +87,16 @@ func openEar(ctx context.Context, c sttConfig) *ear {
 				} `json:"serverContent"`
 			}
 			if json.Unmarshal(data, &m) != nil {
+				e.last.Store(messageKind(data))
 				return
 			}
 			if m.SetupComplete != nil {
+				if !e.ready.Swap(true) {
+					c.log.log.Info("transcribe: live connected", "conn", e.no, "ms", time.Since(l.born).Milliseconds(), "model", c.model, "langs", e.lang)
+				}
 				l.MarkReady()
+			} else if m.ServerContent == nil || m.ServerContent.InputTranscription == nil || strings.TrimSpace(m.ServerContent.InputTranscription.Text) == "" {
+				e.last.Store(messageKind(data))
 			}
 			if m.ServerContent != nil && m.ServerContent.InputTranscription != nil {
 				if t := strings.TrimSpace(m.ServerContent.InputTranscription.Text); t != "" {
@@ -91,6 +108,7 @@ func openEar(ctx context.Context, c sttConfig) *ear {
 			}
 		},
 	})
+	go c.log.watch(e)
 	return e
 }
 
@@ -99,6 +117,7 @@ func (e *ear) usable(langs []string) bool {
 }
 
 func (e *ear) Start() {
+	e.inUse.Store(true)
 	e.link.Send(map[string]any{"realtimeInput": map[string]any{"activityStart": map[string]any{}}})
 }
 
@@ -131,6 +150,14 @@ type heard struct {
 // the same audio also goes to the backup model, and whichever answers first is used. If the backup has had too many requests,
 // the live model, which has a limit of its own, hears the audio a second time.
 func hear(ctx context.Context, e *ear, audio []float32, c sttConfig) heard {
+	var g hearing
+	h := hearTurn(ctx, e, audio, c, &g)
+	c.log.turn(e, &g, h, len(audio), ctx.Err() != nil)
+	return h
+}
+
+// hearTurn does the work of hear; g is only for the log.
+func hearTurn(ctx context.Context, e *ear, audio []float32, c sttConfig, g *hearing) heard {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, sttTotalTimeout)
 	defer cancel()
@@ -142,11 +169,13 @@ func hear(ctx context.Context, e *ear, audio []float32, c sttConfig) heard {
 	dead := e.link.dead
 	select {
 	case t := <-e.final:
+		g.liveHeard = true
 		return done(e.collect(t), "live", nil)
 	case <-late.C:
 	case <-dead:
 		select { // text may have arrived just before the close
 		case t := <-e.final:
+			g.liveHeard = true
 			return done(t, "live", nil)
 		default:
 		}
@@ -160,6 +189,7 @@ func hear(ctx context.Context, e *ear, audio []float32, c sttConfig) heard {
 		err  error
 	}
 	backup := make(chan result, 1)
+	g.backup, g.backupAt = "unanswered", time.Now() // until it answers: the live model can be faster
 	go func() {
 		t, err := transcribeClip(ctx, audio, c)
 		backup <- result{t, err}
@@ -171,16 +201,20 @@ func hear(ctx context.Context, e *ear, audio []float32, c sttConfig) heard {
 	for {
 		select {
 		case t := <-e.final:
+			g.liveHeard = true
 			return done(e.collect(t), "live", nil)
 		case t := <-secondFinal:
+			g.second = "heard"
 			return done(second.collect(t), "live", nil)
 		case r := <-backup:
+			g.backupAnswered(r.text, r.err)
 			if r.text != "" {
 				return done(r.text, "backup", nil)
 			}
 			if backupErr = r.err; r.err == nil {
 				grace = time.After(100 * time.Millisecond) // both agree there were no words, unless the live text is just landing
 			} else if errors.Is(r.err, errTooManyRequests) {
+				g.second = "no_text"
 				second = openEar(ctx, c)
 				defer second.Close()
 				second.Start()
@@ -241,7 +275,12 @@ func transcribeClip(ctx context.Context, audio []float32, c sttConfig) (string, 
 		return "", err
 	}
 	for try := 1; ; try++ {
+		started := time.Now()
 		text, retry, err := transcribeOnce(ctx, body, c)
+		if err != nil && ctx.Err() == nil {
+			c.log.count("backup_requests_failed")
+			c.log.log.Warn("transcribe: backup request failed", "try", try, "ms", time.Since(started).Milliseconds(), "model", c.backup, "err", c.log.why(err))
+		}
 		if err == nil || !retry || try >= sttBackupTries {
 			return text, err
 		}
@@ -269,12 +308,12 @@ func transcribeOnce(ctx context.Context, body []byte, c sttConfig) (text string,
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
 		if resp.StatusCode == http.StatusTooManyRequests {
-			return "", false, errTooManyRequests
+			return "", false, fmt.Errorf("%w: %s", errTooManyRequests, googleReason(raw))
 		}
 		if resp.StatusCode >= 500 {
-			return "", true, fmt.Errorf("%w: HTTP %d", errTranscriberBusy, resp.StatusCode)
+			return "", true, fmt.Errorf("%w: HTTP %d: %s", errTranscriberBusy, resp.StatusCode, googleReason(raw))
 		}
-		return "", false, fmt.Errorf("transcribe clip: HTTP %d: %.200s", resp.StatusCode, raw)
+		return "", false, fmt.Errorf("transcribe clip: HTTP %d: %s", resp.StatusCode, googleReason(raw))
 	}
 	var out struct {
 		Candidates []struct {
