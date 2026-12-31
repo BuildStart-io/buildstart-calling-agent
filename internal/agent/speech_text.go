@@ -36,6 +36,34 @@ func unglue(s string) string {
 	return word + " " + end
 }
 
+var (
+	customersRe    = regexp.MustCompile(`(?i)\bcustomers +(ලා[\p{Sinhala}\x{200c}\x{200d}]*)`)
+	customersEndRe = regexp.MustCompile(`(?i)\bcustomers *$`)
+)
+
+// The endings of "customers ලා". Other words begin with the same letters, such as "ලාභ" (profit).
+var customersEndings = map[string]bool{
+	"ලා": true, "ලාත්": true, "ලාම": true, "ලාද": true, "ලායි": true, "ලාව": true, "ලාවත්": true,
+	"ලාට": true, "ලාටත්": true, "ලාටම": true, "ලාටද": true,
+	"ලාගේ": true, "ලාගෙ": true, "ලාගේත්": true, "ලාගෙත්": true, "ලාගෙන්": true, "ලාගෙනුත්": true,
+}
+
+// joinCustomers writes "customers ලාට" as the one word කස්ටමර්ස්ලාට: written as two words, the voice often takes a breath
+// between them and stresses the second. Only the voice gets this spelling. Text arrives word by word, so "customers" at the
+// end waits (rest) for the word after it.
+func joinCustomers(text string) (ready, rest string) {
+	text = customersRe.ReplaceAllStringFunc(text, func(s string) string {
+		if end := s[strings.LastIndexByte(s, ' ')+1:]; customersEndings[end] {
+			return "කස්ටමර්ස්" + end
+		}
+		return s
+	})
+	if at := customersEndRe.FindStringIndex(text); at != nil {
+		return text[:at[0]], text[at[0]:]
+	}
+	return text, ""
+}
+
 // speechCleaner turns the model's streamed text into text that can be spoken: no [tags], markdown, emoji or line breaks.
 // Text is released at word ends, so a tag or word split over two pieces is handled whole. Nothing is released until there
 // is a letter or digit to say.

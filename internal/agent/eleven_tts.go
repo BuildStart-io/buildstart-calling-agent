@@ -45,6 +45,7 @@ type mouth struct {
 	voiceID string
 	lang    string
 	newTurn bool
+	waiting string // see joinCustomers
 	sink    atomic.Pointer[mouthSink]
 }
 
@@ -104,12 +105,22 @@ func (m *mouth) usable(lang string) bool {
 }
 
 func (m *mouth) Say(text string) {
+	text, m.waiting = joinCustomers(m.waiting + text)
+	m.send(text)
+}
+
+func (m *mouth) send(text string) {
+	if text == "" {
+		return
+	}
 	m.link.Send(map[string]any{"inputs": []any{map[string]any{"text": text, "voice_id": m.voiceID, "new_turn": m.newTurn}}})
 	m.newTurn = false
 }
 
 // Finish speaks whatever is still waiting; turnDone follows its last audio.
 func (m *mouth) Finish() {
+	m.send(m.waiting)
+	m.waiting = ""
 	m.link.Send(map[string]any{"flush": true})
 	m.newTurn = true
 }
