@@ -140,37 +140,5 @@ func (ls *landlineService) handleRecording(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "call id and agent_id required"})
 		return
 	}
-	prefix := landlineRecordingPrefix(strings.ToLower(agentID))
-	if r.URL.Query().Get("presign") == "1" {
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		defer cancel()
-		obj, info, err := openRecordingObject(ctx, "global", prefix, callID)
-		if err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "recording not found"})
-			return
-		}
-		_ = obj.Close()
-		if info.Size == 0 {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "recording not found"})
-			return
-		}
-		u, err := presignRecordingURL(ctx, "global", prefix, callID, 15*time.Minute)
-		if err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "recording unavailable"})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"url": u, "expires_in_seconds": 900})
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
-	defer cancel()
-	obj, info, err := openRecordingObject(ctx, "global", prefix, callID)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "recording not found"})
-		return
-	}
-	defer obj.Close()
-	w.Header().Set("Content-Type", "audio/wav")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s.wav"`, callID))
-	http.ServeContent(w, r, callID+".wav", info.LastModified, obj)
+	serveGlobalRecording(w, r, landlineRecordingPrefix(strings.ToLower(agentID)), callID)
 }

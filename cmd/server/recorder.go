@@ -350,10 +350,12 @@ func uploadCallRecording(ctx context.Context, rec *CallAudioRecorder, platform, 
 		// Private object key — never expose an unauthenticated public URL for Global recordings.
 		storedRef = "global-private:" + objectName
 		if outbox != nil {
-			_, _ = outbox.Enqueue(uploadCtx, platform, sessionID, rec.businessID, sessionID, "recording.ready", map[string]any{
+			if _, err := outbox.Enqueue(uploadCtx, platform, sessionID, rec.businessID, sessionID, "recording.ready", map[string]any{
 				"call_id":       rec.callID,
 				"recording_key": objectName,
-			})
+			}); err != nil {
+				log.Error("recording uploaded but the dashboard could not be told", "call_id", rec.callID, "err", err)
+			}
 		}
 	} else {
 		publicBase := strings.TrimSpace(os.Getenv("MINIO_PUBLIC_URL"))

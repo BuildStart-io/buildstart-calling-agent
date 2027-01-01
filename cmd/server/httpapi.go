@@ -67,6 +67,7 @@ func (s *server) routes() http.Handler {
 	// Recordings (Private bucket streaming / presigned access)
 	mux.HandleFunc("GET /api/sessions/{sid}/calls/{id}/recording", s.handleSessionGetRecording)
 	mux.HandleFunc("GET /api/v1/sessions/{sid}/calls/{id}/recording", s.handleSessionGetRecording)
+	mux.HandleFunc("GET /api/v1/agents/{agent_id}/calls/{id}/recording", s.handleAgentGetRecording)
 
 	// Direct WebRTC & WebSocket Audio Streaming
 	mux.HandleFunc("POST /api/calls/{id}/webrtc", s.handleDirectWebRTC)
