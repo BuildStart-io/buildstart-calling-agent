@@ -18,7 +18,7 @@ func TestBuildRelayConfigs(t *testing.T) {
 
 		{IP: "4.4.4.4", Protocol: 0, Key: "k4", RawToken: nil},
 
-		{IP: "5.5.5.5", Protocol: 0, Key: "k5", RawToken: []byte{5}, RelayName: ""},
+		{IP: "5.5.5.5", Port: 3480, Protocol: 0, Key: "k5", RawToken: []byte{5}, RelayName: ""},
 	}
 
 	got := buildRelayConfigs(endpoints)
@@ -31,6 +31,9 @@ func TestBuildRelayConfigs(t *testing.T) {
 	}
 	if got[0].RelayID != 7 || got[0].AuthTokenID != "a1" || got[0].Key != "k1" {
 		t.Errorf("first config fields not mapped: %+v", got[0])
+	}
+	if got[1].Port != 3480 {
+		t.Errorf("the port WhatsApp gives must be used: %+v", got[1])
 	}
 	if got[1].IP != "5.5.5.5" || got[1].Name != "5.5.5.5" {
 		t.Errorf("expected name fallback to IP for second config: %+v", got[1])

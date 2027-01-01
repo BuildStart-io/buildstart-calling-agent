@@ -69,8 +69,14 @@ func buildRelayConfigs(endpoints []core.RelayEndpoint) []transport.RelayConfig {
 		if name == "" {
 			name = ep.IP
 		}
+		// WhatsApp says which port each server uses: 3478 for its own, 3480 for the ones inside internet providers.
+		// On the wrong port a server never answers, and callers' phones prefer the one inside their own provider.
+		port := ep.Port
+		if port == 0 {
+			port = 3478
+		}
 		relays = append(relays, transport.RelayConfig{
-			IP: ep.IP, Port: 3478, Token: ep.Token, AuthToken: ep.AuthToken,
+			IP: ep.IP, Port: port, Token: ep.Token, AuthToken: ep.AuthToken,
 			RawAuthToken: ep.RawAuthToken, RawToken: ep.RawToken, Key: ep.Key,
 			RelayID: ep.RelayID, Name: name, AuthTokenID: ep.AuthTokenID,
 		})

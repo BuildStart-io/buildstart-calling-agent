@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"os"
 	"strings"
 	"sync"
@@ -719,6 +720,11 @@ func (s *Session) noteCallStanza(tag string, from types.JID, data *waBinary.Node
 	}
 }
 
+// ringTime is how long an incoming WhatsApp call rings before the agent answers: 5 to 8 seconds, different each time, like a person.
+func ringTime() time.Duration {
+	return 5*time.Second + rand.N(3*time.Second+1)
+}
+
 func (s *Session) onIncomingOffer(ctx context.Context, evt *events.CallOffer) {
 	node := wrapCall(evt.From, evt.Data)
 	callID := callIDFromNode(node)
@@ -811,7 +817,8 @@ func (s *Session) onIncomingOffer(ctx context.Context, evt *events.CallOffer) {
 	cm.HandleCallOffer(ctx, node, evt.From)
 
 	if cfg.AutoAnswer {
-		s.log.Info("auto-answering incoming WhatsApp call after 1.2s ring", "call_id", callID)
+		ring := ringTime()
+		s.log.Info("auto-answering incoming WhatsApp call after ringing", "call_id", callID, "ring_ms", ring.Milliseconds())
 		go func() {
 			if ac, ok := s.reg.get(callID); ok {
 				if ac.voiceAgent != nil && ac.voiceAgent.IsEnabled() {
@@ -823,7 +830,7 @@ func (s *Session) onIncomingOffer(ctx context.Context, evt *events.CallOffer) {
 					}()
 				}
 			}
-			time.Sleep(1200 * time.Millisecond)
+			time.Sleep(ring)
 			if ac, ok := s.reg.get(callID); !ok || ac.cm == nil || ac.cm.CurrentCall() == nil || ac.cm.CurrentCall().IsEnded() {
 				s.log.Info("call ended or canceled during ring delay; skipping auto-answer", "call_id", callID)
 				return
