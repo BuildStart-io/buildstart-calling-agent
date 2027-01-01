@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -830,6 +831,10 @@ func (s *Session) onIncomingOffer(ctx context.Context, evt *events.CallOffer) {
 			s.mgr.broker.recordCallEvent(callID, "accepting", "Accepting incoming call", "")
 			s.mgr.broker.emitIncomingClaimed(s.platform, s.id, s.businessID, callID, "auto-answer")
 			if err := cm.AcceptCall(context.Background(), callID); err != nil {
+				if errors.Is(err, call.ErrNoCallKey) { // keeps ringing; the caller gets the message and the callback
+					s.log.Warn("incoming call not answered: its key could not be read", "call_id", callID)
+					return
+				}
 				s.log.Error("failed to auto-answer incoming call", "call_id", callID, "err", err)
 				s.mgr.broker.recordCallEvent(callID, "accept_error", "Failed to answer call: "+err.Error(), "")
 				_ = cm.RejectCall(context.Background(), callID, core.EndCallReasonDeclined)

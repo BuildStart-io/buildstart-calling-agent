@@ -22,6 +22,12 @@ func TestIncomingCallReachesActiveOnRelayConnect(t *testing.T) {
 	}
 	m.currentCall = call
 
+	m.onRelayConnected()
+	if call.IsActive() {
+		t.Fatal("no audio may start before our accept is sent")
+	}
+	m.acceptSent = true
+
 	// codec is nil, so the silence keepalive started inside is a no-op.
 	m.onRelayConnected()
 

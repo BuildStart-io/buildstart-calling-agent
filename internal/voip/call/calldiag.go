@@ -2,7 +2,6 @@ package call
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -12,7 +11,6 @@ import (
 	"wacalls/internal/voip/wanode"
 
 	waBinary "go.mau.fi/whatsmeow/binary"
-	"go.mau.fi/whatsmeow/types"
 )
 
 // Call diagnostics: what happened on one call, step by step, so a call with no caller audio can be explained from
@@ -26,7 +24,7 @@ type callDiag struct {
 
 	sent    map[string]string // stanza we sent -> "waiting" | "ok" | "error ..." | "no reply"
 	peer    map[string]int    // signalling stanzas received from the other side
-	devices []string          // caller devices the accept was encrypted for
+	devices []string          // caller device the accept was sent to
 
 	rtcp, audio, otherRTP, notReady  int
 	decryptErrs, decodeErrs, decoded int
@@ -47,7 +45,7 @@ type Diagnostics struct {
 	HasCallKey     bool                  `json:"has_call_key"`     // the offer's encryption key could be read
 	Sent           map[string]string     `json:"sent"`             // our stanzas and WhatsApp's answer to each
 	FromPeer       map[string]int        `json:"from_peer"`        // stanzas the caller's phone sent us
-	AcceptDevices  []string              `json:"accept_devices"`   // caller devices the accept was encrypted for
+	AcceptDevices  []string              `json:"accept_devices"`   // caller device the accept was sent to
 	Relays         []transport.RelayStat `json:"relays"`           // media servers: did we and the caller reach them
 	PacketsOut     int                   `json:"packets_out"`      // audio packets we sent
 	AudioIn        int                   `json:"audio_packets_in"` // audio packets from the caller
@@ -75,9 +73,10 @@ func (d *callDiag) begin() {
 	d.late, d.missed = 0, 0
 }
 
-func (d *callDiag) accepted() {
+func (d *callDiag) accepted(device string) {
 	d.mu.Lock()
 	d.acceptAt = time.Now()
+	d.devices = []string{device}
 	d.mu.Unlock()
 }
 
@@ -189,40 +188,6 @@ func ackResult(ack *waBinary.Node) string {
 		return "error " + e
 	}
 	return "ok"
-}
-
-// acceptProbe notes which caller devices the accept is encrypted for; everything is passed through unchanged.
-type acceptProbe struct {
-	core.VoipSocket
-	m *CallManager
-}
-
-func (p acceptProbe) GetUSyncDevices(ctx context.Context, jids []types.JID) ([]types.JID, error) {
-	out, err := p.VoipSocket.GetUSyncDevices(ctx, jids)
-	if err != nil {
-		p.m.log.Warn("accept: caller device lookup failed", "err", err)
-	}
-	return out, err
-}
-
-func (p acceptProbe) CreateParticipantNodes(ctx context.Context, devices []types.JID, key []byte, attrs waBinary.Attrs) ([]waBinary.Node, bool, error) {
-	nodes, identity, err := p.VoipSocket.CreateParticipantNodes(ctx, devices, key, attrs)
-	list := make([]string, len(devices))
-	for i, d := range devices {
-		list[i] = d.String()
-	}
-	p.m.diag.mu.Lock()
-	p.m.diag.devices = list
-	p.m.diag.mu.Unlock()
-	p.m.log.Info("accept encrypted", "devices", strings.Join(list, ","), "nodes", len(nodes), "first_node", firstTo(nodes), "with_identity", identity, "err", err)
-	return nodes, identity, err
-}
-
-func firstTo(nodes []waBinary.Node) string {
-	if len(nodes) == 0 {
-		return ""
-	}
-	return fmt.Sprint(nodes[0].Attrs["jid"])
 }
 
 // Diagnostics returns the current summary. Call it before the media is cleaned up.

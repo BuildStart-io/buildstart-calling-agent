@@ -85,6 +85,7 @@ func (m *CallManager) HandleCallOffer(ctx context.Context, node *waBinary.Node, 
 		call.RelayData = rd
 	}
 	m.currentCall = call
+	m.acceptSent = false
 	m.initialTransportSent = false
 
 	selfJid := m.sock.OwnLID()
@@ -115,7 +116,7 @@ func (m *CallManager) HandleCallOffer(ctx context.Context, node *waBinary.Node, 
 	// When the offer arrives WITHOUT embedded relay endpoints (which happens
 	// when WhatsApp's server hasn't pre-allocated relays), the ack to our
 	// preaccept is the only place relay info is delivered.
-	preacceptNode := signaling.BuildPreacceptStanza(peerJid, callID, creatorJid)
+	preacceptNode := signaling.BuildIncomingPreacceptStanza(callID, callerDevice(call), creatorJid)
 	go func() {
 		ackNode, err := m.sock.Query(ctx, preacceptNode)
 		if err != nil {
@@ -290,6 +291,9 @@ func (m *CallManager) HandleCallTransport(ctx context.Context, node *waBinary.No
 
 	creator := wanode.MustJID(call.CallCreator)
 	reply := signaling.BuildTransportReplyStanza(peerJid, call.CallID, creator)
+	if call.Direction == core.CallDirectionIncoming {
+		reply = signaling.AddressTo(peerJid, reply)
+	}
 	if err := m.sock.SendNode(ctx, reply); err != nil {
 		m.log.Warn("transport reply error", "call_id", call.CallID, "err", err)
 	} else {

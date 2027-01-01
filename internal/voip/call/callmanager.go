@@ -35,6 +35,7 @@ type CallManager struct {
 	firstPacketSent       bool
 	initialTransportSent  bool
 	outgoingPreacceptSent bool
+	acceptSent            bool // our answer to the current incoming call is out; no audio may leave before it
 	acceptedByJid         string
 	debeEnabled           bool
 	inbox                 *audioInbox // this call's caller audio, put back in order; see callmanager_inbox.go
@@ -159,6 +160,9 @@ func (m *CallManager) StartCall(ctx context.Context, callID string, peerJid type
 	return nil
 }
 
+// ErrNoCallKey: the offer's key could not be read, so an answered call would be silent. Let it ring and be called back.
+var ErrNoCallKey = &CallError{"cannot accept call: missing end-to-end encryption key from offer"}
+
 func (m *CallManager) AcceptCall(ctx context.Context, callID string) error {
 	m.mu.Lock()
 	call := m.currentCall
@@ -178,67 +182,57 @@ func (m *CallManager) AcceptCall(ctx context.Context, callID string) error {
 		m.mu.Unlock()
 		return &CallError{"call cannot be accepted in state " + string(call.StateData.State)}
 	}
-	if call.EncryptionKey == nil {
+	if call.PeerEncryptionKey == nil {
 		m.mu.Unlock()
-		return &CallError{"cannot accept call: missing end-to-end encryption key from offer"}
+		return ErrNoCallKey
 	}
 	_ = call.ApplyTransition(Transition{Type: TransitionLocalAccepted})
-	m.diag.accepted()
-	m.emitState()
-	key := call.EncryptionKey
-	peer := wanode.MustJID(call.PeerJid)
 	creator := wanode.MustJID(call.CallCreator)
-	targetPeer := peer
-	if targetPeer.Device == 0 && creator.Device != 0 {
-		targetPeer = creator
-	}
+	caller := callerDevice(call)
+	m.diag.accepted(caller.String())
+	m.emitState()
 	isVideo := call.MediaType == core.CallMediaTypeVideo
 	relayData := call.RelayData
 	m.mu.Unlock()
 
-	if key != nil {
-		acceptNode, err := signaling.BuildAcceptStanza(ctx, acceptProbe{m.sock, m}, callID, key, targetPeer, creator, isVideo)
-		if err != nil {
-			m.log.Error("build accept failed", "err", err)
-			m.diag.setSent("accept", "send failed: build: "+err.Error())
-		} else {
-			m.log.Info("accept raw node", "xml", acceptNode.String())
-			if err := m.sendTracked(ctx, "accept", callID, acceptNode); err != nil {
-				m.log.Error("accept send error", "err", err)
-			}
-		}
+	accept := signaling.BuildAcceptStanza(callID, caller, creator, isVideo)
+	m.log.Info("accept raw node", "xml", accept.String())
+	if err := m.sendTracked(ctx, "accept", callID, accept); err != nil {
+		m.log.Error("accept send error", "err", err)
+	}
+	m.mu.Lock()
+	m.acceptSent = true
+	m.mu.Unlock()
 
-		cleanPeer := wanode.MustJID(wanode.CleanJID(peer.String()))
-		transport := waBinary.Node{
-			Tag:   "call",
-			Attrs: waBinary.Attrs{"to": cleanPeer, "id": signaling.GenerateCallStanzaID()},
-			Content: []waBinary.Node{{
-				Tag: "transport",
-				Attrs: waBinary.Attrs{
-					"call-id": callID, "call-creator": creator,
-					"transport-message-type": "1", "p2p-cand-round": "1",
-				},
-				Content: []waBinary.Node{{Tag: "net", Attrs: waBinary.Attrs{"medium": "2", "protocol": "0"}}},
-			}},
-		}
-		_ = m.sendTracked(ctx, "transport", callID, transport)
-		_ = m.sendTracked(ctx, "mute", callID, signaling.BuildMuteV2Stanza(cleanPeer, callID, creator, 0))
+	transport := waBinary.Node{
+		Tag:   "call",
+		Attrs: waBinary.Attrs{"to": caller, "id": signaling.GenerateCallStanzaID()},
+		Content: []waBinary.Node{{
+			Tag: "transport",
+			Attrs: waBinary.Attrs{
+				"call-id": callID, "call-creator": creator,
+				"transport-message-type": "1", "p2p-cand-round": "1",
+			},
+			Content: []waBinary.Node{{Tag: "net", Attrs: waBinary.Attrs{"medium": "2", "protocol": "0"}}},
+		}},
+	}
+	_ = m.sendTracked(ctx, "transport", callID, transport)
+	_ = m.sendTracked(ctx, "mute", callID, signaling.AddressTo(caller, signaling.BuildMuteV2Stanza(caller, callID, creator, 0)))
 
-		if relayData != nil && len(relayData.Endpoints) > 0 {
-			var entries []signaling.RelayLatencyEntry
-			for _, ep := range relayData.Endpoints {
-				rtt := 70
-				if ep.C2RRtt != nil {
-					rtt = *ep.C2RRtt
-				}
-				entries = append(entries, signaling.RelayLatencyEntry{
-					RelayName:    ep.RelayName,
-					Latency:      rtt,
-					AddressBytes: ep.AddressBytes,
-				})
+	if relayData != nil && len(relayData.Endpoints) > 0 {
+		var entries []signaling.RelayLatencyEntry
+		for _, ep := range relayData.Endpoints {
+			rtt := 70
+			if ep.C2RRtt != nil {
+				rtt = *ep.C2RRtt
 			}
-			_ = m.sendTracked(ctx, "relaylatency", callID, signaling.BuildRelayLatencyStanza(cleanPeer, callID, creator, entries, nil))
+			entries = append(entries, signaling.RelayLatencyEntry{
+				RelayName:    ep.RelayName,
+				Latency:      rtt,
+				AddressBytes: ep.AddressBytes,
+			})
 		}
+		_ = m.sendTracked(ctx, "relaylatency", callID, signaling.AddressTo(caller, signaling.BuildRelayLatencyStanza(caller, callID, creator, entries, nil)))
 	}
 
 	if relayData != nil {
@@ -261,6 +255,10 @@ func (m *CallManager) AcceptCall(ctx context.Context, callID string) error {
 	}
 	m.log.Info("call accepted", "call_id", callID)
 	return nil
+}
+
+func callerDevice(c *CallInfo) types.JID {
+	return signaling.CallerDevice(wanode.MustJID(c.PeerJid), wanode.MustJID(c.CallCreator))
 }
 
 func (m *CallManager) setupIncomingMedia(call *CallInfo, relayData *core.RelayData) {
@@ -303,6 +301,9 @@ func (m *CallManager) RejectCall(ctx context.Context, callID string, reason core
 	}
 	_ = call.ApplyTransition(Transition{Type: TransitionLocalRejected, Reason: reason})
 	node := signaling.BuildRejectStanza(wanode.MustJID(call.PeerJid), call.CallID, wanode.MustJID(call.CallCreator))
+	if call.Direction == core.CallDirectionIncoming {
+		node = signaling.AddressTo(callerDevice(call), node)
+	}
 	m.currentCall = nil
 	m.emitState()
 	m.mu.Unlock()
@@ -321,6 +322,9 @@ func (m *CallManager) EndCall(ctx context.Context, reason core.EndCallReason) er
 	}
 	_ = call.ApplyTransition(Transition{Type: TransitionTerminated, Reason: reason})
 	node := signaling.BuildTerminateStanza(wanode.MustJID(call.PeerJid), call.CallID, wanode.MustJID(call.CallCreator))
+	if call.Direction == core.CallDirectionIncoming {
+		node = signaling.AddressTo(callerDevice(call), node)
+	}
 	ended := call
 	m.currentCall = nil
 	m.emitState()

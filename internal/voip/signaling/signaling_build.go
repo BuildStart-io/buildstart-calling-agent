@@ -11,8 +11,10 @@ import (
 )
 
 var (
-	capabilityOffer     = []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xfa, 0x53}
-	capabilityPreaccept = []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xfa, 0x53}
+	capabilityOffer = []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xfa, 0x53}
+	// What WhatsApp Web says about itself when it answers a call; this server is linked the same way.
+	capabilityWebAccept    = []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xbb, 0x13}
+	capabilityWebPreaccept = []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xbb, 0x07}
 )
 
 func BuildOfferStanza(ctx context.Context, sock core.VoipSocket, callID string, callKey []byte, peerJid types.JID, isVideo bool) (waBinary.Node, error) {
@@ -73,80 +75,51 @@ func BuildOfferStanza(ctx context.Context, sock core.VoipSocket, callID string, 
 	}, nil
 }
 
-func ensureTargetPeer(peerJid, callCreator types.JID) types.JID {
+// CallerDevice is the exact device an incoming call came from: the caller's phone, or a linked one such as WhatsApp Web.
+func CallerDevice(peerJid, callCreator types.JID) types.JID {
 	if peerJid.Device == 0 && callCreator.Device != 0 {
 		return callCreator
 	}
 	return peerJid
 }
 
-func BuildAcceptStanza(ctx context.Context, sock core.VoipSocket, callID string, callKey []byte, peerJid, callCreator types.JID, isVideo bool) (waBinary.Node, error) {
-	target := ensureTargetPeer(peerJid, callCreator)
-
-	rawDevices, err := sock.GetUSyncDevices(ctx, []types.JID{target, callCreator})
-	if err != nil || len(rawDevices) == 0 {
-		rawDevices = []types.JID{target}
-	}
-	_ = sock.AssertSessions(ctx, rawDevices, false)
-
-	nodes, includeDeviceIdentity, err := sock.CreateParticipantNodes(ctx, rawDevices, callKey, waBinary.Attrs{"count": "0"})
-	if err != nil {
-		nodes, includeDeviceIdentity, err = sock.CreateParticipantNodes(ctx, []types.JID{target}, callKey, waBinary.Attrs{"count": "0"})
-		if err != nil {
-			return waBinary.Node{}, fmt.Errorf("encrypt accept: %w", err)
-		}
-	}
-
-	encNode := extractEncFromParticipant(nodes)
-	if encNode == nil {
-		return waBinary.Node{}, fmt.Errorf("no enc node produced for accept")
-	}
-
-	acceptContent := []waBinary.Node{
-		{Tag: "audio", Attrs: waBinary.Attrs{"enc": "opus", "rate": "16000"}},
-		{Tag: "net", Attrs: waBinary.Attrs{"medium": "2"}},
-		{Tag: "encopt", Attrs: waBinary.Attrs{"keygen": "2"}},
-		{Tag: "capability", Attrs: waBinary.Attrs{"ver": "1"}, Content: capabilityOffer},
-		*encNode,
-	}
-	if includeDeviceIdentity {
-		if di, ok := sock.AccountDeviceIdentityNode(); ok {
-			acceptContent = append(acceptContent, di)
-		}
-	}
-	if isVideo {
-		acceptContent = append(acceptContent, waBinary.Node{Tag: "video", Attrs: waBinary.Attrs{"enc": "vp8"}})
-	}
-
-	targetTo := target
-	if targetTo.IsEmpty() {
-		targetTo = wanode.MustJID(wanode.CleanJID(peerJid.String()))
-	}
-	return waBinary.Node{
-		Tag:   "call",
-		Attrs: waBinary.Attrs{"to": targetTo, "id": GenerateCallStanzaID()},
-		Content: []waBinary.Node{{
-			Tag:     "accept",
-			Attrs:   waBinary.Attrs{"call-id": callID, "call-creator": callCreator},
-			Content: acceptContent,
-		}},
-	}, nil
+// AddressTo sends a call stanza to one exact device. The builders below address the main phone by default.
+func AddressTo(device types.JID, node waBinary.Node) waBinary.Node {
+	node.Attrs["to"] = device
+	return node
 }
 
-func extractEncFromParticipant(nodes []waBinary.Node) *waBinary.Node {
-	for _, n := range nodes {
-		n := n
-		if n.Tag == "enc" {
-			return &n
-		}
-		for _, c := range wanode.NodeChildren(&n) {
-			c := c
-			if c.Tag == "enc" {
-				return &c
-			}
-		}
+// BuildAcceptStanza answers an incoming call the way WhatsApp Web does. It carries no call key and no device identity:
+// both sides use the key the caller sent in the offer, and callers' phones ignored an accept with a key of its own.
+// Same shape as github.com/oxidezap/whatsapp-rust (wacore/src/stanza/call.rs, build_accept).
+func BuildAcceptStanza(callID string, caller, callCreator types.JID, isVideo bool) waBinary.Node {
+	content := []waBinary.Node{{Tag: "audio", Attrs: waBinary.Attrs{"enc": "opus", "rate": "16000"}}}
+	if isVideo {
+		content = append(content, waBinary.Node{Tag: "video", Attrs: waBinary.Attrs{"enc": "vp8"}})
 	}
-	return nil
+	content = append(content,
+		waBinary.Node{Tag: "net", Attrs: waBinary.Attrs{"medium": "2"}},
+		waBinary.Node{Tag: "encopt", Attrs: waBinary.Attrs{"keygen": "2"}},
+		waBinary.Node{Tag: "capability", Attrs: waBinary.Attrs{"ver": "1"}, Content: capabilityWebAccept},
+	)
+	return AddressTo(caller, callWrap(caller, waBinary.Node{
+		Tag:     "accept",
+		Attrs:   waBinary.Attrs{"call-id": callID, "call-creator": callCreator},
+		Content: content,
+	}))
+}
+
+// BuildIncomingPreacceptStanza tells the caller that an incoming call is ringing here, as WhatsApp Web does.
+func BuildIncomingPreacceptStanza(callID string, caller, callCreator types.JID) waBinary.Node {
+	return AddressTo(caller, callWrap(caller, waBinary.Node{
+		Tag:   "preaccept",
+		Attrs: waBinary.Attrs{"call-id": callID, "call-creator": callCreator},
+		Content: []waBinary.Node{
+			{Tag: "audio", Attrs: waBinary.Attrs{"enc": "opus", "rate": "16000"}},
+			{Tag: "encopt", Attrs: waBinary.Attrs{"keygen": "2"}},
+			{Tag: "capability", Attrs: waBinary.Attrs{"ver": "1"}, Content: capabilityWebPreaccept},
+		},
+	}))
 }
 
 func BuildTerminateStanza(peerJid types.JID, callID string, callCreator types.JID) waBinary.Node {
