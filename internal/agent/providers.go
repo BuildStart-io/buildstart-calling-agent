@@ -5,8 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -24,6 +27,9 @@ import (
 //     from two minutes after the test began; a call in progress keeps its order.
 //   - Slow spells come between the tests, so real replies are watched too: when 3 of the last 5 start late, the provider is set
 //     aside for half an hour, at once and for every call.
+//
+// Every test, every change and every provider that was set aside is also written to a history file (see history), which is never
+// cleared: the server's log only goes back some weeks.
 //
 // A nil *Providers works: it gives the standard order and watches nothing.
 type Providers struct {
@@ -44,10 +50,38 @@ type Providers struct {
 
 // providerState is kept in a file, so that a restart changes nothing.
 type providerState struct {
-	Order    []string         `json:"order"`
-	LastTest time.Time        `json:"last_test"` // the test time (8, 14, 19 or 22 o'clock) that was done last
-	Results  []providerResult `json:"results"`
-	Samples  []*sampleSet     `json:"samples"`
+	Order    []string               `json:"order"`
+	LastTest time.Time              `json:"last_test"` // the test time (8, 14, 19 or 22 o'clock) that was done last
+	Results  []providerResult       `json:"results"`
+	Real     map[string]realReplies `json:"real"` // real calls since the last test
+	Samples  []*sampleSet           `json:"samples"`
+}
+
+// realReplies counts the replies of real calls for which a provider was asked first.
+type realReplies struct {
+	Replies int `json:"replies"`
+	Late    int `json:"late"`
+}
+
+// providerEvent is a line of the history file.
+type providerEvent struct {
+	At    string `json:"at"`    // Sri Lanka time
+	Event string `json:"event"` // "test", "set aside" or "back"
+
+	// test
+	For       string                 `json:"for,omitempty"` // its fixed time
+	TookS     int                    `json:"took_s,omitempty"`
+	Prompt    string                 `json:"prompt,omitempty"` // which prompt: tests with different ones can't be compared in ms
+	Changed   *bool                  `json:"changed,omitempty"`
+	Before    []string               `json:"before,omitempty"`
+	After     []string               `json:"after,omitempty"`
+	Why       string                 `json:"why,omitempty"`
+	Results   []providerResult       `json:"results,omitempty"`
+	RealCalls map[string]realReplies `json:"real_calls_since_last_test,omitempty"`
+
+	// set aside, back
+	Provider string `json:"provider,omitempty"`
+	Until    string `json:"until,omitempty"`
 }
 
 type asideTime struct{ since, until time.Time }
@@ -71,6 +105,11 @@ type providerResult struct {
 	Score    int    `json:"score_ms"` // between the two: one very slow answer counts, but doesn't decide
 	Answers  int    `json:"answers"`
 	Errors   int    `json:"errors"`
+
+	Times     []int   `json:"times_ms,omitempty"` // every answer in the order it was asked; -1 is an error
+	CachedPct int     `json:"cached_pct"`         // share of the prompt that the provider remembered
+	CostUSD   float64 `json:"cost_usd"`
+	LastError string  `json:"last_error,omitempty"`
 }
 
 func (r providerResult) usable() bool { return r.Answers > 0 && r.Errors*5 <= r.Answers+r.Errors }
@@ -165,11 +204,27 @@ func (p *Providers) report(provider string, late bool) {
 	if p == nil {
 		return
 	}
+	if ev := p.count(provider, late); ev != nil {
+		p.history(*ev)
+	}
+}
+
+// count returns an event if the provider is set aside now.
+func (p *Providers) count(provider string, late bool) *providerEvent {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
+	if p.state.Real == nil {
+		p.state.Real = map[string]realReplies{}
+	}
+	real := p.state.Real[provider]
+	real.Replies++
+	if late {
+		real.Late++
+	}
+	p.state.Real[provider], p.dirty = real, true
 	if now.Before(p.aside[provider].until) {
-		return // asked before it was set aside, or all of them are
+		return nil // asked before it was set aside, or all of them are
 	}
 	r := append(p.recent[provider], late)
 	r = r[max(0, len(r)-watchReplies):]
@@ -181,11 +236,57 @@ func (p *Providers) report(provider string, late bool) {
 		}
 	}
 	if n < watchLate {
-		return
+		return nil
 	}
 	delete(p.recent, provider)
-	p.aside[provider] = asideTime{now, now.Add(watchAside)}
-	p.log.Warn("providers: slow in real calls, set aside", "provider", provider, "late", n, "of", len(r), "until", now.Add(watchAside).In(sriLanka).Format("15:04"))
+	until := now.Add(watchAside)
+	p.aside[provider] = asideTime{now, until}
+	why := fmt.Sprintf("%d of the last %d real replies started late", n, len(r))
+	p.log.Warn("providers: slow in real calls, set aside", "provider", provider, "why", why, "until", until.In(sriLanka).Format("15:04"))
+	return &providerEvent{Event: "set aside", Provider: provider, Until: until.In(sriLanka).Format("15:04"), Why: why}
+}
+
+// takeBack ends the time aside. usable looks at the clock itself; this is for the log and the history.
+func (p *Providers) takeBack() {
+	now := p.now()
+	var back []string
+	p.mu.Lock()
+	for name, a := range p.aside {
+		if !now.Before(a.until) {
+			delete(p.aside, name)
+			back = append(back, name)
+		}
+	}
+	p.mu.Unlock()
+	p.logBack(back, "its time aside is over")
+}
+
+func (p *Providers) logBack(names []string, why string) {
+	slices.Sort(names)
+	for _, name := range names {
+		p.log.Info("providers: back in use", "provider", name, "why", why)
+		p.history(providerEvent{Event: "back", Provider: name, Why: why})
+	}
+}
+
+// history adds a line to the history file, which is next to the state file. It holds no words of calls.
+func (p *Providers) history(ev providerEvent) {
+	ev.At = p.now().In(sriLanka).Format("2006-01-02 15:04:05")
+	raw, err := json.Marshal(ev)
+	if err == nil {
+		err = os.MkdirAll(filepath.Dir(p.file), 0o700)
+	}
+	var f *os.File
+	if err == nil {
+		f, err = os.OpenFile(strings.TrimSuffix(p.file, ".json")+"-history.jsonl", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	}
+	if err == nil {
+		_, err = f.Write(append(raw, '\n'))
+		err = errors.Join(err, f.Close())
+	}
+	if err != nil {
+		p.log.Error("providers: could not write the history", "err", err)
+	}
 }
 
 // remember keeps a moment of a real call for the next tests, without the caller's number.
@@ -287,6 +388,7 @@ func (p *Providers) Run(ctx context.Context) {
 	defer tick.Stop()
 	saved := time.Now()
 	for {
+		p.takeBack()
 		p.testIfDue(ctx)
 		if time.Since(saved) > time.Minute || ctx.Err() != nil {
 			saved = time.Now()
@@ -325,11 +427,12 @@ func (p *Providers) testIfDue(ctx context.Context) {
 	began := p.now()
 	p.log.Info("providers: test started", "for", slot.Format("15:04"), "moments", len(set.Moments))
 	results := p.measure(ctx, set)
+	took := p.now().Sub(began)
 	if ctx.Err() != nil {
 		return // done again after the restart
 	}
 	for _, r := range results {
-		p.log.Info("providers: result", "provider", r.Provider, "score_ms", r.Score, "median_ms", r.Median, "average_ms", r.Average, "answers", r.Answers, "errors", r.Errors)
+		p.log.Info("providers: result", "provider", r.Provider, "score_ms", r.Score, "median_ms", r.Median, "average_ms", r.Average, "answers", r.Answers, "errors", r.Errors, "cached_pct", r.CachedPct, "cost_usd", r.CostUSD, "times_ms", r.Times)
 	}
 	if wait := slot.Add(testChangeAfter).Sub(p.now()); wait > 0 {
 		select {
@@ -338,24 +441,31 @@ func (p *Providers) testIfDue(ctx context.Context) {
 		case <-time.After(wait):
 		}
 	}
-	p.apply(slot, began, results)
+	p.apply(slot, began, took, set.ID, results)
 }
 
-func (p *Providers) apply(slot, began time.Time, results []providerResult) {
+func (p *Providers) apply(slot, began time.Time, took time.Duration, prompt string, results []providerResult) {
 	p.mu.Lock()
 	old := p.state.Order
 	order, why := chooseOrder(old, results)
-	p.state.Order, p.state.LastTest, p.state.Results = order, slot, results
+	real := p.state.Real
+	p.state.Order, p.state.LastTest, p.state.Results, p.state.Real = order, slot, results, nil
+	var back []string
 	if why != "no usable result" {
 		for name, a := range p.aside { // the test is newer than what the watch saw
 			if a.since.Before(began) {
 				delete(p.aside, name)
+				back = append(back, name)
 			}
 		}
 		clear(p.recent)
 	}
 	p.mu.Unlock()
-	p.log.Info("providers: decided", "changed", old[0] != order[0], "first", order[0], "before", old[0], "order", order, "why", why)
+	changed := old[0] != order[0]
+	p.log.Info("providers: decided", "changed", changed, "first", order[0], "before", old[0], "order", order, "why", why, "real_calls", real)
+	p.history(providerEvent{Event: "test", For: slot.Format("2006-01-02 15:04"), TookS: int(took.Seconds()), Prompt: prompt, Changed: &changed,
+		Before: old, After: order, Why: why, Results: results, RealCalls: real})
+	p.logBack(back, "a new test was done")
 	p.save(true)
 }
 
@@ -404,6 +514,11 @@ func (p *Providers) measure(ctx context.Context, set sampleSet) []providerResult
 	var tools []map[string]any
 	_ = json.Unmarshal(set.Tools, &tools)
 	names := standardOrder
+	type total struct {
+		usage llmUsage
+		err   string
+	}
+	totals := make([]total, len(names))         // each provider only writes its own
 	ask := func(moment json.RawMessage) []int { // first words in ms per provider; -1 is an error
 		var rest []map[string]any
 		_ = json.Unmarshal(moment, &rest)
@@ -426,9 +541,12 @@ func (p *Providers) measure(ctx context.Context, set sampleSet) []providerResult
 				if words == 0 {
 					words = time.Since(began) // it only used a tool
 				}
+				u := &totals[i].usage
+				u.prompt, u.cached, u.cost = u.prompt+r.usage.prompt, u.cached+r.usage.cached, u.cost+r.usage.cost
 				if out[i] = int(words.Milliseconds()); r.err != nil {
 					out[i] = -1
 					if ctx.Err() == nil {
+						totals[i].err = r.err.Error()
 						p.log.Warn("providers: no answer in the test", "provider", name, "err", r.err)
 					}
 				}
@@ -458,13 +576,18 @@ func (p *Providers) measure(ctx context.Context, set sampleSet) []providerResult
 	}
 	out := make([]providerResult, len(names))
 	for i, name := range names {
-		out[i] = summarize(name, times[i])
+		r, t := summarize(name, times[i]), totals[i]
+		r.CostUSD, r.LastError = math.Round(t.usage.cost*1e4)/1e4, t.err
+		if t.usage.prompt > 0 {
+			r.CachedPct = 100 * t.usage.cached / t.usage.prompt
+		}
+		out[i] = r
 	}
 	return out
 }
 
 func summarize(name string, times []int) providerResult {
-	r := providerResult{Provider: name}
+	r := providerResult{Provider: name, Times: times}
 	ms := make([]int, 0, len(times))
 	sum := 0
 	for _, t := range times {

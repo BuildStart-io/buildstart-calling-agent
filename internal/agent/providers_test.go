@@ -35,6 +35,26 @@ func moments(p *Providers, system string, n int) {
 	}
 }
 
+func historyFile(p *Providers) string {
+	return filepath.Join(filepath.Dir(p.file), "providers-history.jsonl")
+}
+
+func readHistory(t *testing.T, p *Providers) (out []providerEvent) {
+	t.Helper()
+	raw, err := os.ReadFile(historyFile(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var e providerEvent
+		if err := json.Unmarshal([]byte(l), &e); err != nil {
+			t.Fatal(err, l)
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
 func TestLastTestTime(t *testing.T) {
 	at := func(s string) time.Time {
 		v, err := time.ParseInLocation("2006-01-02 15:04:05", s, sriLanka)
@@ -124,8 +144,18 @@ func TestSlowProviderIsSetAside(t *testing.T) {
 		p.report(openai, true)
 	}
 	first(google) // all are slow: nothing better to do
+	p.takeBack()
 	now = now.Add(watchAside)
 	first(google)
+	p.takeBack()
+	p.takeBack()
+	var got []string
+	for _, e := range readHistory(t, p) {
+		got = append(got, e.Event+" "+e.Provider)
+	}
+	if want := []string{"set aside " + google, "set aside " + azure, "set aside " + openai, "back " + azure, "back " + google, "back " + openai}; !slices.Equal(got, want) {
+		t.Fatalf("history %v", got)
+	}
 	p.report(google, true)
 	first(google) // it starts from zero
 	if !slices.Equal(p.order(), standardOrder) {
@@ -198,7 +228,7 @@ func providerServer(t *testing.T, p *Providers, delay map[string]time.Duration, 
 			return
 		}
 		time.Sleep(delay[name])
-		say(w, hello)
+		say(w, hello+"\n\ndata: "+`{"usage":{"prompt_tokens":1000,"completion_tokens":5,"cost":0.0001,"prompt_tokens_details":{"cached_tokens":900}}}`)
 	}))
 	t.Cleanup(srv.Close)
 	p.base, p.http = srv.URL, srv.Client()
@@ -244,6 +274,25 @@ func TestProviderTestChangesTheOrder(t *testing.T) {
 	if !slices.Equal(q.order(), p.order()) || !q.state.LastTest.Equal(slot) || len(q.state.Samples[0].Moments) != 7 {
 		t.Fatalf("not kept: %+v", q.state.Order)
 	}
+	h := readHistory(t, p)
+	if len(h) != 3 || h[0].Event != "set aside" || h[0].Provider != google || h[0].Why != "3 of the last 3 real replies started late" {
+		t.Fatalf("history %+v", h)
+	}
+	if e := h[1]; e.Event != "test" || e.For != "2027-01-02 14:00" || !strings.HasPrefix(e.At, "2027-01-02 14:02:0") || e.TookS < 1 || e.Prompt == "" || !*e.Changed ||
+		e.Before[0] != google || e.After[0] != openai || e.Why != "clearly faster" || len(e.Results) != 3 || e.RealCalls[google] != (realReplies{3, 3}) {
+		t.Fatalf("history of the test %+v", e)
+	}
+	for _, r := range h[1].Results {
+		if len(r.Times) != testRounds || r.CachedPct != 90 || r.CostUSD != 0.0021 {
+			t.Errorf("result %+v", r)
+		}
+	}
+	if h[2].Event != "back" || h[2].Provider != google || len(p.state.Real) != 0 {
+		t.Fatalf("history %+v", h[2])
+	}
+	if raw, _ := os.ReadFile(historyFile(p)); strings.Contains(string(raw), "line ") || strings.Contains(string(raw), "9477") {
+		t.Fatal("words of a call in the history")
+	}
 	if st, err := os.Stat(p.file); err != nil || st.Mode().Perm() != 0o600 {
 		t.Fatalf("file: %v %v", st, err)
 	}
@@ -256,6 +305,9 @@ func TestProviderTestWithFailures(t *testing.T) {
 	p.testIfDue(context.Background())
 	if got := p.order(); got[0] == google || got[2] != google {
 		t.Fatalf("order %v", got)
+	}
+	if h := readHistory(t, p); len(h) != 1 || h[0].Why != "the current one failed" || h[0].Results[0].Errors != testRounds || !strings.Contains(h[0].Results[0].LastError, "503") || h[0].Results[0].Times[0] != -1 {
+		t.Fatalf("history %+v", h)
 	}
 	before := p.order()
 	p.state.LastTest = time.Time{}
