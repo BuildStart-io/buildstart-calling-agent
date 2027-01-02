@@ -189,7 +189,13 @@ func (ls *landlineService) onInbound(line manager.Line, settings manager.Setting
 		return
 	}
 	defer release()
+	ls.track(c) // visible and can be hung up while it rings
+	defer ls.untrack(c.id)
 	sc.Ringing()
+	if !c.ring(sc, ls.ringTime()) {
+		ls.emitMissed(c, "caller_hung_up")
+		return
+	}
 	media, err := ls.mediaEngine(settings)
 	if err != nil {
 		c.log.Error("landline media engine", "err", err)
@@ -214,6 +220,23 @@ func (ls *landlineService) onInbound(line manager.Line, settings manager.Setting
 		}
 	}()
 	ls.runCall(c, sc, peer, gl, maxSec, func() error { return sc.Answer(context.Background(), answer) })
+}
+
+// ring lets an incoming call ring for d before it is answered. Audio is set up only afterwards, so answering works the same however
+// long it rang. False: the caller hung up (or the call was ended here) first.
+func (c *landlineCall) ring(sc *sip.Call, d time.Duration) bool {
+	c.log.Info("landline ringing before answering", "ring_ms", d.Milliseconds())
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-sc.Done():
+	case <-c.stop:
+		sc.Reject(480, "Temporarily Unavailable")
+	}
+	c.log.Info("landline call ended while ringing", "end_reason", sc.EndReason())
+	return false
 }
 
 // ringUnanswered implements D18: send 180 Ringing and never answer. The caller hears ringing until they hang up

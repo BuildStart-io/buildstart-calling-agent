@@ -720,7 +720,7 @@ func (s *Session) noteCallStanza(tag string, from types.JID, data *waBinary.Node
 	}
 }
 
-// ringTime is how long an incoming WhatsApp call rings before the agent answers: 5 to 8 seconds, different each time, like a person.
+// ringTime is how long an incoming call (WhatsApp or landline) rings before the agent answers: 5 to 8 seconds, different each time, like a person.
 func ringTime() time.Duration {
 	return 5*time.Second + rand.N(3*time.Second+1)
 }

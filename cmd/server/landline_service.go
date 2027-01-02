@@ -61,7 +61,8 @@ type landlineService struct {
 	callsMu sync.Mutex
 	calls   map[string]*landlineCall
 
-	// Seams for the end-to-end test; production uses the session store and the outbox.
+	// Seams for the tests; production uses ringTime, the session store and the outbox.
+	ringTime    func() time.Duration
 	agentConfig func(ctx context.Context, agentID string) (AgentConfigRow, error)
 	emit        func(agentID, lineID, partitionKey, eventType string, data any)
 }
@@ -100,6 +101,7 @@ func newLandlineService(s *server, fetch func(context.Context, manager.FetchRequ
 		return s.sessions.store.getAgentConfig(ctx, agentID)
 	}
 	ls.emit = ls.enqueue
+	ls.ringTime = ringTime
 	if fetch == nil {
 		fetch = ls.fetchConfig
 	}
