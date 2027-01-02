@@ -14,12 +14,12 @@ import (
 
 func TestProviderPrefs(t *testing.T) {
 	js := func(v any) string { b, _ := json.Marshal(v); return string(b) }
-	if got := js(providerPrefs("openai/gpt-6.1-terra", false)); got != `{"allow_fallbacks":true,"data_collection":"deny","order":["google-vertex/global","azure","openai"]}` {
+	if got := js(providerPrefs("openai/gpt-6.1-terra", nil, false)); got != `{"allow_fallbacks":true,"data_collection":"deny","order":["google-vertex/global","azure","openai"]}` {
 		t.Fatalf("terra = %s", got)
 	}
 	for _, m := range []string{"openai/gpt-6-luna", "openai/gpt-6.1-terra-mini", ""} { // unchanged for every other model
 		for _, again := range []bool{false, true} {
-			if got := js(providerPrefs(m, again)); got != `{"data_collection":"deny","sort":"latency"}` {
+			if got := js(providerPrefs(m, []string{"azure", "openai"}, again)); got != `{"data_collection":"deny","sort":"latency"}` {
 				t.Fatalf("%q = %s", m, got)
 			}
 		}

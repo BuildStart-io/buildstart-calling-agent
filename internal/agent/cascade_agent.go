@@ -114,6 +114,7 @@ type CascadeOptions struct {
 	Tools       []ToolDeclaration
 	// DeferStart prepares nothing until the call is answered (outgoing calls may never be).
 	DeferStart bool
+	Providers  *Providers // who runs the model; nil is the standard order
 
 	// Tests point these at fake servers.
 	ElevenLabsBase, OpenRouterBase, GeminiWSBase, GeminiHTTPBase string
@@ -265,7 +266,8 @@ func NewCascadeAgent(o CascadeOptions, log *slog.Logger) *CascadeAgent {
 		stt: sttConfig{apiKey: o.STTKey, model: c.STTModel, backup: c.STTBackup, langs: c.STTLangs, vocab: c.Vocabulary,
 			backupAfter: time.Duration(c.STTBackupAfter) * time.Millisecond, wsBase: o.GeminiWSBase, httpBase: o.GeminiHTTPBase, http: cascadeHTTP,
 			log: newSTTLog(log.With("component", "transcribe"), o.STTKey)},
-		llm: llmConfig{apiKey: o.OpenRouterKey, model: c.LLM, spare: c.LLMSpare, effort: c.Thinking, tools: llmTools(o.Tools), base: o.OpenRouterBase, http: cascadeHTTP},
+		llm: llmConfig{apiKey: o.OpenRouterKey, model: c.LLM, spare: c.LLMSpare, effort: c.Thinking, tools: llmTools(o.Tools), base: o.OpenRouterBase, http: cascadeHTTP,
+			providers: o.Providers, order: o.Providers.order()},
 		tts: ttsConfig{apiKey: o.ElevenLabsKey, voiceID: c.VoiceID, model: c.TTSModel, dict: c.Dictionary, lang: c.Lang,
 			stability: c.Stability, similarity: c.Similarity, base: o.ElevenLabsBase},
 		wake: make(chan struct{}, 1), audioInCh: make(chan []float32, 200),
@@ -1039,6 +1041,7 @@ func (a *CascadeAgent) think(r *cascadeReply, messages []map[string]any, cue str
 	mayBeEmpty := r.canBeNone || r.ownWords
 	llm := a.llm
 	llm.stay = looksMisheard(messages)
+	a.llm.watched = true // from the second request on: in the first one the provider may not remember the prompt yet
 	if cue != "" {
 		messages = append(messages, map[string]any{"role": "system", "content": cue})
 	}
@@ -1055,6 +1058,9 @@ func (a *CascadeAgent) think(r *cascadeReply, messages []map[string]any, cue str
 			})
 		})
 		a.post(func() { a.onThought(r, res) })
+		if res.err == nil && r.ctx.Err() == nil {
+			llm.providers.remember(llm, messages)
+		}
 	}()
 }
 
@@ -1077,7 +1083,7 @@ func (a *CascadeAgent) addWords(r *cascadeReply, words string) {
 
 func (a *CascadeAgent) onThought(r *cascadeReply, res llmResult) {
 	r.thinking = false
-	a.log.Info("cascade: thought", "model", res.model, "provider", res.provider, "tries", res.tries, "tools", len(res.calls), "prompt", res.usage.prompt, "cached", res.usage.cached, "dropped", r.ctx.Err() != nil)
+	a.log.Info("cascade: thought", "model", res.model, "provider", res.provider, "asked", res.asked, "tries", res.tries, "tools", len(res.calls), "prompt", res.usage.prompt, "cached", res.usage.cached, "dropped", r.ctx.Err() != nil)
 	a.mu.Lock()
 	a.stats.usage.prompt += res.usage.prompt
 	a.stats.usage.cached += res.usage.cached

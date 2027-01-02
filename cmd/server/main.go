@@ -16,6 +16,8 @@ import (
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
 	"go.mau.fi/whatsmeow/store"
 	"google.golang.org/protobuf/proto"
+
+	"wacalls/internal/agent"
 )
 
 func init() {
@@ -85,6 +87,11 @@ func main() {
 		os.Exit(1)
 	}
 	defer srv.sessions.disconnectAll()
+
+	if _, orKey, _, ok := localVoiceKeys(); ok { // before the first call can come in
+		voiceProviders = agent.NewProviders("data/voice-providers.json", orKey, log)
+		go voiceProviders.Run(ctx)
+	}
 
 	if err := srv.sessions.Restore(ctx); err != nil {
 		log.Error("session restore failed", "err", err)

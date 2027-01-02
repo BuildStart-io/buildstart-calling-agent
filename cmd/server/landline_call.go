@@ -470,7 +470,7 @@ func (c *landlineCall) buildAgent(cfg AgentConfigRow, opts landlineCallOptions, 
 	}
 	if useLocalVoice {
 		o := agent.CascadeOptions{
-			Config: localVoice, ElevenLabsKey: elKey, OpenRouterKey: orKey, STTKey: sttKey,
+			Config: localVoice, ElevenLabsKey: elKey, OpenRouterKey: orKey, STTKey: sttKey, Providers: voiceProviders,
 			Prompt: cfg.BusinessPrompt, CallContext: landlineContext(cfg, c.phone, c.direction, opts.Context),
 			Greeting: greeting, DeferStart: c.direction != "inbound",
 		}

@@ -27,35 +27,23 @@ const (
 	llmProviderPreference = "latency"
 )
 
-// llmProviderOrder: models whose fastest provider we measured ourselves. OpenRouter tries these
-// providers first, in this order, and only goes to others when they fail. "latency" sorting follows
-// OpenRouter's own figures, which sent many Terra replies to slower providers (on 16 Dec: Google
-// 1.8 s, Azure 2.0 s, OpenAI 2.5 s from the end of the caller's words to her first word).
-// Other models keep the fastest-first sorting.
-var llmProviderOrder = map[string][]string{
-	"openai/gpt-6.1-terra": {"google-vertex/global", "azure", "openai"},
-}
-
-// llmAgainOrder: the order for asking the same question again because the first answer is late or failed. When Google is slow,
-// it is slow for both requests (2 Jan: 3 to 3.5 s for most replies of a call), so the second one starts elsewhere.
-var llmAgainOrder = map[string][]string{
-	"openai/gpt-6.1-terra": {"azure", "openai", "google-vertex/global"},
-}
-
-// providerPrefs: OpenRouter's provider settings for one request. Only providers that don't keep or
-// train on the conversation.
-func providerPrefs(model string, again bool) map[string]any {
+// providerPrefs: OpenRouter's provider settings for one request. Only providers that don't keep or train on the conversation.
+// order is for GPT Terra (see Providers); other models keep OpenRouter's fastest-first sorting. again: the first answer is late
+// or failed. A slow provider is slow for both requests, so the second one starts at the next provider.
+func providerPrefs(model string, order []string, again bool) map[string]any {
 	p := map[string]any{"data_collection": "deny"}
-	orders := llmProviderOrder
-	if again {
-		orders = llmAgainOrder
-	}
-	if order, ok := orders[model]; ok {
-		p["order"] = order
-		p["allow_fallbacks"] = true
-	} else {
+	if model != testedModel {
 		p["sort"] = llmProviderPreference // the fastest first
+		return p
 	}
+	if len(order) == 0 {
+		order = standardOrder
+	}
+	if again {
+		order = append(slices.Clone(order[1:]), order[0])
+	}
+	p["order"] = order
+	p["allow_fallbacks"] = true
 	return p
 }
 
@@ -64,8 +52,12 @@ type llmConfig struct {
 	tools                        []map[string]any
 	base                         string
 	http                         *http.Client
-	again                        bool // the first answer is late or failed: ask another provider, see llmAgainOrder
-	stay                         bool // the caller's last line looks misheard: don't let it end the call (see looksMisheard)
+	providers                    *Providers
+	order                        []string // providers for GPT Terra, the first choice first; fixed when the call starts
+	watched                      bool     // tell providers whether the answer was late
+	again                        bool     // the first answer is late or failed: ask the next provider
+	only                         string   // tests: this provider and no other
+	stay                         bool     // the caller's last line looks misheard: don't let it end the call (see looksMisheard)
 }
 
 // errNoGoodbye: the model wanted to end the call although the caller only gave a short, unclear answer.
@@ -89,6 +81,7 @@ type llmResult struct {
 
 	provider string
 	tries    int
+	asked    string // the provider that was asked first, for GPT Terra
 }
 
 // sayField is added to every tool: the words that go with it. The model rarely speaks in the same message as a tool call, so
@@ -170,6 +163,18 @@ func saidIn(args string) (string, bool) {
 func think(ctx context.Context, c llmConfig, messages []map[string]any, mayBeEmpty bool, onText func(string)) llmResult {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
+	c.order = c.providers.usable(c.order)
+	asked := ""
+	if c.model == testedModel {
+		asked = c.order[0]
+	}
+	reported := asked == "" || !c.watched
+	report := func(late bool) {
+		if !reported {
+			reported = true
+			c.providers.report(asked, late)
+		}
+	}
 	models := []string{c.model, c.model}
 	if c.spare != "" && c.spare != c.model {
 		models = append(models, c.spare)
@@ -211,17 +216,21 @@ func think(ctx context.Context, c llmConfig, messages []map[string]any, mayBeEmp
 			mu.Lock()
 			waiting := winner < 0
 			mu.Unlock()
+			if waiting {
+				report(true)
+			}
 			if waiting && len(cancels) < len(models) {
 				start(true)
 				late.Reset(llmAskAgainAfter)
 			}
 		case a := <-answers:
 			running--
-			a.r.tries = len(cancels)
+			a.r.tries, a.r.asked = len(cancels), asked
 			mu.Lock()
 			w := winner
 			mu.Unlock()
 			if w == a.n {
+				report(false) // unless it was late
 				a.r.err = nil
 				return a.r
 			}
@@ -237,10 +246,12 @@ func think(ctx context.Context, c llmConfig, messages []map[string]any, mayBeEmp
 			again := true
 			if errors.Is(a.r.err, errNoGoodbye) && c.stay { // ask once more, with a hint; that answer counts
 				again = false // the provider was quick, and it remembers the prompt
+				report(false)
 				c.stay = false
 				messages = append(slices.Clone(messages), map[string]any{"role": "system", "content": stayCue})
 				models = slices.Insert(models, len(cancels), c.model)
 			}
+			report(true) // it failed
 			if len(cancels) < len(models) {
 				start(again)
 			} else if running == 0 {
@@ -256,11 +267,15 @@ func thinkOnce(parent context.Context, c llmConfig, model string, messages []map
 	defer cancel()
 	first := time.AfterFunc(llmFirstTokenTimeout, cancel)
 	defer first.Stop()
+	prefs := providerPrefs(model, c.order, c.again)
+	if c.only != "" {
+		prefs = map[string]any{"data_collection": "deny", "only": []string{c.only}, "allow_fallbacks": false}
+	}
 	payload := map[string]any{
 		"model": model, "messages": messages, "stream": true, "max_tokens": llmMaxTokens,
 		"usage":     map[string]any{"include": true},
 		"reasoning": map[string]any{"effort": c.effort},
-		"provider":  providerPrefs(model, c.again),
+		"provider":  prefs,
 	}
 	if len(c.tools) > 0 {
 		payload["tools"] = c.tools

@@ -99,6 +99,9 @@ func localVoiceKeys() (elevenLabs, openRouter, transcribe string, ok bool) {
 	return elevenLabs, openRouter, transcribe, elevenLabs != "" && openRouter != "" && transcribe != ""
 }
 
+// voiceProviders chooses who runs the local voice's model; set at the start of the server. nil is the standard order.
+var voiceProviders *agent.Providers
+
 func (s *Session) buildCallPrompt(cfg AgentConfigRow, peerNum, direction, callContext string) string {
 	if s.platform != "global" && strings.TrimSpace(callContext) == "" {
 		return cfg.BusinessPrompt
@@ -321,7 +324,7 @@ func (s *Session) createCall(callID, peerNum, direction string, preloaded *Agent
 			}
 			if useLocalVoice {
 				o := agent.CascadeOptions{
-					Config: localVoice, ElevenLabsKey: elKey, OpenRouterKey: orKey, STTKey: sttKey,
+					Config: localVoice, ElevenLabsKey: elKey, OpenRouterKey: orKey, STTKey: sttKey, Providers: voiceProviders,
 					Prompt: cfg.BusinessPrompt, CallContext: s.buildCallContext(cfg, peerNum, direction, opts.Context),
 					Greeting: effectiveGreeting, DeferStart: direction != "inbound",
 				}
