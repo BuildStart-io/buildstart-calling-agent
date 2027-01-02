@@ -36,11 +36,21 @@ var llmProviderOrder = map[string][]string{
 	"openai/gpt-6.1-terra": {"google-vertex/global", "azure", "openai"},
 }
 
+// llmAgainOrder: the order for asking the same question again because the first answer is late or failed. When Google is slow,
+// it is slow for both requests (2 Jan: 3 to 3.5 s for most replies of a call), so the second one starts elsewhere.
+var llmAgainOrder = map[string][]string{
+	"openai/gpt-6.1-terra": {"azure", "openai", "google-vertex/global"},
+}
+
 // providerPrefs: OpenRouter's provider settings for one request. Only providers that don't keep or
 // train on the conversation.
-func providerPrefs(model string) map[string]any {
+func providerPrefs(model string, again bool) map[string]any {
 	p := map[string]any{"data_collection": "deny"}
-	if order, ok := llmProviderOrder[model]; ok {
+	orders := llmProviderOrder
+	if again {
+		orders = llmAgainOrder
+	}
+	if order, ok := orders[model]; ok {
 		p["order"] = order
 		p["allow_fallbacks"] = true
 	} else {
@@ -54,6 +64,7 @@ type llmConfig struct {
 	tools                        []map[string]any
 	base                         string
 	http                         *http.Client
+	again                        bool // the first answer is late or failed: ask another provider, see llmAgainOrder
 	stay                         bool // the caller's last line looks misheard: don't let it end the call (see looksMisheard)
 }
 
@@ -154,7 +165,7 @@ func saidIn(args string) (string, bool) {
 }
 
 // think asks for the next reply and passes the words on as they arrive. If the first word is late or the request fails, the
-// same question also goes out again (the third time to the second model), and the first one to answer is used. After the first
+// same question also goes out again (to another provider, and the third time to the second model), and the first one to answer is used. After the first
 // word an error just ends the reply there. mayBeEmpty allows an answer without words or tools.
 func think(ctx context.Context, c llmConfig, messages []map[string]any, mayBeEmpty bool, onText func(string)) llmResult {
 	ctx, stop := context.WithCancel(ctx)
@@ -172,7 +183,7 @@ func think(ctx context.Context, c llmConfig, messages []map[string]any, mayBeEmp
 	var mu sync.Mutex
 	winner := -1
 	running := 0
-	start := func() {
+	start := func(again bool) {
 		n := len(cancels)
 		tctx, cancel := context.WithCancel(ctx)
 		cancels = append(cancels, cancel)
@@ -186,9 +197,10 @@ func think(ctx context.Context, c llmConfig, messages []map[string]any, mayBeEmp
 			return winner == n
 		}
 		c, model, messages := c, models[n], messages // they can change before a later try
+		c.again = again
 		go func() { answers <- answer{n, thinkOnce(tctx, c, model, messages, claim, onText)} }()
 	}
-	start()
+	start(false)
 	late := time.NewTimer(llmAskAgainAfter)
 	defer late.Stop()
 	for {
@@ -200,7 +212,7 @@ func think(ctx context.Context, c llmConfig, messages []map[string]any, mayBeEmp
 			waiting := winner < 0
 			mu.Unlock()
 			if waiting && len(cancels) < len(models) {
-				start()
+				start(true)
 				late.Reset(llmAskAgainAfter)
 			}
 		case a := <-answers:
@@ -222,13 +234,15 @@ func think(ctx context.Context, c llmConfig, messages []map[string]any, mayBeEmp
 				}
 				a.r.err = errors.New("empty answer")
 			}
+			again := true
 			if errors.Is(a.r.err, errNoGoodbye) && c.stay { // ask once more, with a hint; that answer counts
+				again = false // the provider was quick, and it remembers the prompt
 				c.stay = false
 				messages = append(slices.Clone(messages), map[string]any{"role": "system", "content": stayCue})
 				models = slices.Insert(models, len(cancels), c.model)
 			}
 			if len(cancels) < len(models) {
-				start()
+				start(again)
 			} else if running == 0 {
 				return a.r
 			}
@@ -246,7 +260,7 @@ func thinkOnce(parent context.Context, c llmConfig, model string, messages []map
 		"model": model, "messages": messages, "stream": true, "max_tokens": llmMaxTokens,
 		"usage":     map[string]any{"include": true},
 		"reasoning": map[string]any{"effort": c.effort},
-		"provider":  providerPrefs(model),
+		"provider":  providerPrefs(model, c.again),
 	}
 	if len(c.tools) > 0 {
 		payload["tools"] = c.tools
